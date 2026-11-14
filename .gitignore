@@ -44,6 +44,8 @@ corp-bypass-domains.txt
 
 # 脚本备份
 *.bak
+backups/
+.system-dns-before-sb.json
 __pycache__/
 
 # IDE

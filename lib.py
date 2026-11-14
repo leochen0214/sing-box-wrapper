@@ -101,6 +101,98 @@ def _add_dns_domain_resolvers(config: dict) -> None:
 
 # ───────────────────────────── init ─────────────────────────────
 
+def _system_dns_path(dir_path: str) -> str:
+    return os.path.join(dir_path, '.system-dns-before-sb.json')
+
+
+def cmd_system_dns_save(dir_path: str) -> None:
+    """Save macOS physical network services' DNS settings before changing them."""
+    if sys.platform != 'darwin':
+        return
+    path = _system_dns_path(dir_path)
+    state = {}
+    if os.path.exists(path):
+        with open(path) as f:
+            state = json.load(f)
+    order = subprocess.check_output(['networksetup', '-listnetworkserviceorder'], text=True)
+    service = None
+    for line in order.splitlines():
+        match = re.match(r'^\(\d+\) (.+)$', line)
+        if match:
+            service = match.group(1)
+        elif line.startswith('('):
+            device = re.search(r'Device: (en\d+)\)', line)
+            if service and device and service not in state:
+                raw = subprocess.check_output(['networksetup', '-getdnsservers', service], text=True).strip()
+                if "aren't any DNS Servers" in raw:
+                    state[service] = []
+                else:
+                    servers = raw.splitlines()
+                    for server in servers:
+                        ipaddress.ip_address(server.strip())
+                    state[service] = servers
+            service = None
+    if not state:
+        raise RuntimeError('没有找到可设置 DNS 的物理网络服务')
+    # open existing files without truncating permissions; new snapshots are private.
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, 'w') as f:
+        json.dump(state, f, ensure_ascii=False, indent=2)
+        f.write('\n')
+
+
+def _set_system_dns(service: str, servers: list[str]) -> None:
+    args = ['networksetup', '-setdnsservers', service, *(servers or ['Empty'])]
+    if os.geteuid() != 0:
+        args = ['sudo', '-n', *args]
+    subprocess.run(args, check=True)
+
+
+def cmd_system_dns_restore(dir_path: str) -> None:
+    path = _system_dns_path(dir_path)
+    if sys.platform != 'darwin' or not os.path.exists(path):
+        return
+    with open(path) as f:
+        state = json.load(f)
+    errors = []
+    for service, servers in state.items():
+        try:
+            _set_system_dns(service, servers)
+        except subprocess.CalledProcessError:
+            errors.append(service)
+    if errors:
+        raise RuntimeError('恢复 DNS 失败，保留恢复文件: ' + ', '.join(errors))
+    os.unlink(path)
+    print('系统 DNS 已恢复')
+
+
+def cmd_system_dns_enable(dir_path: str) -> None:
+    if sys.platform != 'darwin':
+        return
+    cmd_system_dns_save(dir_path)
+    path = _system_dns_path(dir_path)
+    with open(path) as f:
+        state = json.load(f)
+    try:
+        for service in state:
+            _set_system_dns(service, ['127.0.0.1'])
+    except Exception:
+        cmd_system_dns_restore(dir_path)
+        raise
+    print('系统 DNS → 127.0.0.1:53 → sing-box → 代理 DNS')
+
+
+def cmd_local_dns_enabled(run_config: str) -> None:
+    with open(run_config) as f:
+        config = json.load(f)
+    enabled = any(
+        ib.get('tag') == 'dns-in' and ib.get('listen') == '127.0.0.1' and ib.get('listen_port') == 53
+        for ib in config.get('inbounds', [])
+    )
+    if not enabled:
+        sys.exit(1)
+
+
 def _read_env(env_file: str) -> dict[str, str]:
     """命名 profile 继承同目录 .env，显式设置的字段优先。"""
     env: dict[str, str] = {}
@@ -542,6 +634,11 @@ def cmd_build_run_config(
 
     proxy_domains = read_domains('proxy-domains.txt')
     direct_domains = read_domains('direct-domains.txt')
+    if any(s.get('tag') == 'remote' for s in config.get('dns', {}).get('servers', [])):
+        config['dns'].setdefault('rules', [])[0:0] = [
+            {'domain_suffix': proxy_domains, 'server': 'remote'},
+            {'domain_keyword': ['datadog', 'sentry', 'sift'], 'server': 'remote'},
+        ]
     rules = config.get('route', {}).get('rules', [])
     if proxy_domains:
         idx = next((i for i, r in enumerate(rules) if 'geoip-cn' in r.get('rule_set', [])), len(rules))
@@ -550,20 +647,31 @@ def cmd_build_run_config(
         idx = next((i for i, r in enumerate(rules) if 'geosite-cn' in r.get('rule_set', [])), len(rules) - 1)
         rules.insert(idx + 1, {'outbound': 'direct', 'domain_suffix': direct_domains})
 
-    # 检测系统 DNS（公司 DHCP 分配的 DNS，用于解析内网域名）
-    sys_dns = _detect_sys_dns()
-
     default_iface_val = default_iface or None
+    resolve_strategy = config.get('dns', {}).get('strategy', 'prefer_ipv4')
+
+    # 桌面模式提供本机 DNS；系统解析也能进入代理，而不依赖应用使用 SOCKS。
+    # 仅在生成桌面运行配置时添加，避免导出到 iOS。
+    local_dns = {'type': 'direct', 'tag': 'dns-in', 'listen': '127.0.0.1', 'listen_port': 53}
+    config['inbounds'] = [ib for ib in config['inbounds'] if ib.get('tag') != 'dns-in'] + [local_dns]
+    dns_resolver = config.get('route', {}).get('default_domain_resolver')
+    claude_rules = [
+        {'outbound': 'proxy', 'domain_keyword': ['datadog', 'sentry', 'sift']},
+        {'outbound': 'proxy', 'ip_cidr': ['160.79.104.0/21', '2607:6bc0::/32']},
+    ]
+    # DNS 入口与 Claude 强制规则必须先于私网、广告和国内直连规则。
+    rules.insert(0, {'inbound': ['dns-in'], 'action': 'hijack-dns'})
+    proxy_rule = next((r for r in rules if r.get('domain_suffix') == proxy_domains and r.get('outbound') == 'proxy'), None)
+    if proxy_rule:
+        rules.remove(proxy_rule)
+    insert_at = next((i for i, r in enumerate(rules) if r.get('action', 'route') not in ('sniff', 'hijack-dns')), len(rules))
+    rules[insert_at:insert_at] = ([proxy_rule] if proxy_rule else []) + claude_rules
 
     # 清理遗留的 _cdn_enabled 字段（若历史 config.json 还残留），不影响功能
     config.pop('_cdn_enabled', None)
 
     if cmd == 'mixed':
         config['inbounds'] = [ib for ib in config['inbounds'] if ib['type'] != 'tun']
-        if sys_dns:
-            for s in config['dns']['servers']:
-                if s['tag'] == 'local':
-                    s['server'] = sys_dns
         # 重排路由规则：域名规则在前 → resolve → IP 规则在后
         # resolve 会将域名替换为 IP，之后域名规则不再匹配，所以必须先检查域名规则
         old_rules = config['route']['rules']
@@ -574,7 +682,7 @@ def cmd_build_run_config(
                 ip_rules.append(r)
             else:
                 domain_rules.append(r)
-        config['route']['rules'] = domain_rules + [{'action': 'resolve', 'strategy': 'prefer_ipv4'}] + ip_rules
+        config['route']['rules'] = domain_rules + [{'action': 'resolve', 'strategy': resolve_strategy}] + ip_rules
         if default_iface_val:
             config['route'].pop('auto_detect_interface', None)
             config['route']['default_interface'] = default_iface_val
@@ -597,18 +705,7 @@ def cmd_build_run_config(
                         corp_proxy = (proxy_match.group(1), int(proxy_match.group(2)))
             except Exception:
                 pass
-        sys_dns = sys_dns or '223.5.5.5'
-        config['dns'] = {
-            'servers': [
-                {'tag': 'remote', 'type': 'tcp', 'server': '8.8.8.8', 'detour': 'proxy'},
-                {'tag': 'local', 'type': 'udp', 'server': sys_dns}
-            ],
-            'rules': [
-                {'domain_suffix': domains, 'server': 'remote'}
-            ],
-            'final': 'local',
-            'strategy': 'prefer_ipv4'
-        }
+        # 保留基础配置的 DNS 策略，不能因切换模式恢复本地解析。
         route_final = 'direct'
         if corp_proxy:
             config['outbounds'].append({
@@ -622,13 +719,16 @@ def cmd_build_run_config(
         )
         config['route'] = {
             **route_iface,
-            'default_domain_resolver': 'local',
+            **({'default_domain_resolver': dns_resolver} if dns_resolver else {}),
             'rules': [
+                {'inbound': ['dns-in'], 'action': 'hijack-dns'},
+                {'port': 53, 'action': 'hijack-dns'},
                 {'action': 'sniff'},
                 {'protocol': 'dns', 'action': 'hijack-dns'},
             ] + [
                 {'outbound': 'proxy', 'domain_suffix': domains},
-                {'action': 'resolve', 'strategy': 'prefer_ipv4'},
+            ] + claude_rules + [
+                {'action': 'resolve', 'strategy': resolve_strategy},
                 {'outbound': 'direct', 'ip_is_private': True}
             ],
             'final': route_final
@@ -707,9 +807,23 @@ def cmd_export_ios(base: str, out: str, dir_path: str, sub_url: str) -> None:
 
     # DNS servers: 新版格式(1.12+) → 旧版格式（SFI 兼容）
     # type+server → address (如 type:tcp + server:8.8.8.8 → address:tcp://8.8.8.8)
-    for s in config.get('dns', {}).get('servers', []):
+    for s in list(config.get('dns', {}).get('servers', [])):
         srv_type = s.pop('type', 'udp')
         server = s.pop('server', '')
+        server_port = s.pop('server_port', None)
+        tls = s.pop('tls', {})
+        tls_name = tls.get('server_name', server)
+        if srv_type == 'tls' and tls_name != server:
+            # 旧版 DNS 没有 tls.server_name；用域名地址并经代理解析它，避免本地 bootstrap。
+            bootstrap_tag = s['tag'] + '-bootstrap'
+            config['dns']['servers'].append({
+                'tag': bootstrap_tag, 'address': f'tcp://{server}',
+                'detour': s.get('detour', 'proxy'),
+            })
+            s['address_resolver'] = bootstrap_tag
+            server = tls_name
+        if server_port:
+            server = f'{server}:{server_port}'
         s['address'] = server if srv_type == 'udp' else f'{srv_type}://{server}'
 
     # DNS rules: action:reject → server:block
@@ -1133,6 +1247,10 @@ def main() -> None:
     s.add_argument('dir_path')
     s.add_argument('cmd')
     s.add_argument('default_iface')
+
+    for name in ['system-dns-save', 'system-dns-enable', 'system-dns-restore']:
+        s = sub.add_parser(name); s.add_argument('dir_path')
+    s = sub.add_parser('local-dns-enabled'); s.add_argument('run_config')
 
     # export
     s = sub.add_parser('export-ios')

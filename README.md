@@ -67,7 +67,7 @@ sb                           # 默认用法：读取 config.json，mixed 模式
 sb tun                       # tun 模式，全局接管（sb 内部会对 sing-box 自动 sudo）
 ```
 
-> **不要加 `sudo` 前缀跑 sb**。TUN 模式 sb 只对 `sing-box run` 本身 sudo，bash 脚本自己以 user 身份跑。
+> **不要加 `sudo` 前缀跑 sb**。sb 对 TUN、本机 DNS 监听和系统 DNS 设置按需提权，bash 脚本自己以 user 身份跑。
 > 如果用 `sudo sb tun`，PID / MODE / `.config-run.json` 都会被写成 root 所有，下次 `sb mixed`（user 上下文）会碰到 Permission denied。
 
 两种模式对比见 [mixed vs tun](#mixed-vs-tun)。
@@ -261,7 +261,7 @@ sb serve                                 # 起临时 HTTP 服务供 iPhone 拉�
 | 接入方式 | SOCKS5/HTTP 代理 | 虚拟网卡全局接管 |
 | 监听 | `127.0.0.1:10887` | 系统级，无需配置 |
 | 应用需要 | 手动设置代理或 `curl -x socks5://...` | 所有应用自动走代理 |
-| root | 不需要 | 需要（自动 sudo） |
+| root | 本机 DNS 53 端口需要（自动 sudo） | 需要（自动 sudo） |
 | 适合 | 仅浏览器/特定应用 | 全局翻墙 |
 
 两种模式路由规则相同，区别只在流量进入方式。
@@ -283,14 +283,18 @@ sb stop && sb                                  # 重启生效
 
 ```bash
 # mixed 模式
-curl -x socks5://127.0.0.1:10887 https://ifconfig.me    # 应返回代理 IP
-curl -x socks5://127.0.0.1:10887 https://myip.ipip.net  # 应返回国内 IP（CN 直连）
+curl -x socks5h://127.0.0.1:10887 https://ifconfig.me    # 应返回代理 IP，域名由代理解析
+curl -x socks5h://127.0.0.1:10887 https://myip.ipip.net  # 应返回国内 IP（CN 直连）
 
 # tun 模式
 curl https://ifconfig.me
 ```
 
-DNS 泄漏检查：浏览器访问 <https://browserleaks.com/dns>，确认 DNS 服务器为 `8.8.8.8` 而非国内 DNS。
+三个桌面模式均监听 `127.0.0.1:53`，将系统 DNS 交给 sing-box，经代理访问 Google DoT (`8.8.8.8:853`)，没有国内 DNS 回退。DNS 默认使用 `ipv4_only`，避免当前节点不可用的 IPv6 出口影响应用；TUN 仍接管 IPv6 流量。macOS 启动时自动保存物理网络服务的 DNS 设置并改为 `127.0.0.1`，停止时恢复；恢复文件为 `.system-dns-before-sb.json`。若进程被强制终止，可运行 `sb stop` 恢复 DNS。
+
+mixed/claude 模式也能保护普通系统 DNS 查询，但应用连接仍需使用系统代理或显式 HTTP/SOCKS 代理。浏览器应使用系统解析；独立的 DoH、VPN 解析器和不遵守系统代理的应用需要单独配置。Linux 的系统 DNS 需要手动指向 `127.0.0.1`。
+
+DNS 泄漏检查：浏览器访问 <https://browserleaks.com/dns>，确认没有本地运营商解析器。Google 的实际递归服务器地址可能不同于入口 `8.8.8.8`；同时抓取物理网卡上的 DNS 流量，确认测试域名没有通过明文 TCP/UDP 53 端口发出。
 
 ---
 

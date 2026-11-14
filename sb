@@ -24,15 +24,16 @@ LAST_CONFIG_FILE="$DIR/.last-config"  # 上次启动时使用的 BASE_CONFIG 绝
 CLAUDE_DOMAINS_FILE="$DIR/proxy-domains.txt"
 CORP_BYPASS_FILE="$DIR/corp-bypass-domains.txt"
 PROXY_ENV_FILE="$DIR/.sb-proxy.env"
+DNS_STATE_FILE="$DIR/.system-dns-before-sb.json"
 
 # 平台分流：所有跨平台差异收口到下面 os_* 函数族
 OS="$(uname -s)"   # Darwin / Linux
 
-# 不要用 sudo 调用 sb：TUN 模式 sb 会内部 sudo sing-box，bash 自己保持 user 身份即可。
+# 不要用 sudo 调用 sb：TUN/本机 DNS 由 sb 内部提权，bash 自己保持 user 身份即可。
 # 以 root 跑 bash 会把 PID/MODE/.config-run.json 全写成 root 所有，之后 user 上下文的
 # sb 无法覆盖，出现 Permission denied。
 if [ "${SUDO_USER:-}" ] && [ "$EUID" = 0 ]; then
-    echo "Warning: 不需要 sudo sb。直接 'sb tun' 即可，sb 会对 sing-box 自己提权。" >&2
+    echo "Warning: 不需要 sudo sb。直接调用 sb，脚本会对 sing-box 和 DNS 设置按需提权。" >&2
     echo "         继续执行，但本次会把 PID/MODE/.config-run.json 写成 root 所有。" >&2
 fi
 
@@ -289,8 +290,8 @@ current_mode() { [ -f "$MODE_FILE" ] && cat "$MODE_FILE"; }
 # ps -p 能跨 UID 检测进程存在；kill -0 对 root 进程从用户态会返回 EPERM 被误判为不存在
 pid_alive() { [ -n "$1" ] && ps -p "$1" >/dev/null 2>&1; }
 
-# 精确名字匹配，排除 'sudo sing-box ...' 这类命令行包含 sing-box 的父进程
-sing_box_pid() { pgrep -x sing-box 2>/dev/null | head -1; }
+# 按命令开头匹配，兼容绝对路径启动，排除 sudo/env 等父进程。
+sing_box_pid() { pgrep -f '^([^[:space:]]*/)?sing-box[[:space:]]+run([[:space:]]|$)' 2>/dev/null | head -1; }
 
 # 找到活着的 sing-box PID：PID 文件优先（记录的是我们这次启动的进程），不活就兜底到 pgrep
 # 输出 PID 到 stdout，找不到输出空；主要给 is_running / stop_singbox 共用
@@ -389,6 +390,10 @@ disable_system_proxy() { os_disable_proxy; }
 
 stop_singbox() {
     local pid
+    if [ -f "$DNS_STATE_FILE" ]; then
+        sudo -v || return 1
+        lib system-dns-restore "$DIR" || return 1
+    fi
     pid=$(find_singbox_pid)
     if [ -n "$pid" ]; then
         # 如果进程属于 root（TUN 模式下的 sudo sing-box），自动 sudo
@@ -1062,6 +1067,16 @@ esac
 # 读取 .env 同步 VPS IP、生成并校验运行配置后，才停止现有实例。
 # .env 或配置有误时直接退出，正在使用的代理继续运行。
 lib build-run-config "$BASE_CONFIG" "$RUN_CONFIG" "$DIR" "$CMD" "${DEFAULT_IFACE:-}"
+USE_LOCAL_DNS=false
+if lib local-dns-enabled "$RUN_CONFIG"; then
+    USE_LOCAL_DNS=true
+fi
+ROOT_REQUIRED=false
+if [ "$CMD" = "tun" ] || $USE_LOCAL_DNS; then
+    ROOT_REQUIRED=true
+    sudo -v || { echo "TUN 或本机 DNS 53 端口需要 sudo 权限"; exit 1; }
+fi
+
 
 # 如果已在运行，先停掉
 if is_running; then
@@ -1103,11 +1118,10 @@ echo "启动 sing-box ($CMD 模式)..."
 echo "$CMD" > "$MODE_FILE"
 echo "$BASE_CONFIG" > "$LAST_CONFIG_FILE"  # 记住本次启动用的配置文件，给 cdn ip/set 等触发的自动重启用
 
-if [ "$CMD" = "tun" ]; then
-    sudo -v || { echo "需要 sudo 权限"; exit 1; }
-    sudo sing-box run -c "$RUN_CONFIG" -D "$DIR" &
+if $ROOT_REQUIRED; then
+    sudo env -u TZ "$(command -v sing-box)" run -c "$RUN_CONFIG" -D "$DIR" &
 else
-    sing-box run -c "$RUN_CONFIG" -D "$DIR" &
+    env -u TZ sing-box run -c "$RUN_CONFIG" -D "$DIR" &
 fi
 
 # 等最多 3 秒让 sing-box 进程起来，然后抓 PID（用 pgrep -x 精确匹配进程名）
@@ -1127,6 +1141,9 @@ fi
 
 if pid_alive "$sb_pid"; then
     echo "sing-box 已启动 (PID $sb_pid)"
+    if $USE_LOCAL_DNS; then
+        lib system-dns-enable "$DIR" || cleanup
+    fi
     mode_is_proxy && enable_system_proxy
 else
     echo "启动失败，查看日志排查"
@@ -1140,3 +1157,8 @@ _wait_pid="$sb_pid"
 while pid_alive "$_wait_pid"; do
     sleep 1
 done
+
+# 异常退出时也恢复 DNS；模式切换时旧启动器不能覆盖新进程的设置。
+if [ "$(current_pid)" = "$_wait_pid" ]; then
+    lib system-dns-restore "$DIR" || true
+fi

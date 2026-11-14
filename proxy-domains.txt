@@ -1,15 +1,52 @@
-# 始终走代理的域名（每行一个）
-# claude 模式：仅这些域名走代理，其余直连
+# 始终走代理的域名（每行一个，后缀匹配包含所有子域名）
+# claude 模式：这些域名及内置 Claude 关键词/IP 规则走代理，其余按该模式默认出口处理
 # mixed/tun 模式：强制代理（绕过 geoip/geosite 判断）
+
+# Claude / Anthropic：核心、MCP、CDN、认证、身份核验、监控和客服
+# 包含共用第三方服务，匹配这些域名的其他请求也会走代理
 claude.ai
+claude.com
 anthropic.com
 platform.claude.com
+clau.de
+claudemcpclient.com
+claudemcpcontent.com
+claudeusercontent.com
+servd-anthropic-website.b-cdn.net
+anthropic.com.cdn.cloudflare.net
+anthropic.auth0.com
+anthropic-com.ghost.io
+maps.googleapis.com
+withpersona.com
+frompersona.com
+sentry.io
+statsigapi.net
+browser-intake-us5-datadoghq.com
+intercom.io
+intercomcdn.com
+cdn.usefathom.com
+
+# OpenAI：ChatGPT 与 API 服务
 chatgpt.com
 openai.com
-nongliba.cc
+
+# Google / Antigravity：账号登录、Google API（含安全浏览与客户端服务）和 IDE
+googleapis.com
+accounts.google.com
+oauth2.googleapis.com
+antigravity.google
+
+# YouTube：网站与视频资源
+youtube.com
 googlevideo.com
+
+# 开发与协作：GitHub、Notion
 github.com
 notion.so
-openaccount.us.moomoo.com
+
+# moomoo：网站与开户服务
 moomoo.com
-youtube.com
+openaccount.us.moomoo.com
+
+# 代理节点：CDN 中转域名
+nongliba.cc

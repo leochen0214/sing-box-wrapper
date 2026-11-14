@@ -7,29 +7,22 @@
     "servers": [
       {
         "tag": "remote",
-        "type": "tcp",
+        "type": "tls",
         "server": "8.8.8.8",
-        "detour": "proxy"
-      },
-      {
-        "tag": "local",
-        "type": "udp",
-        "server": "223.5.5.5"
+        "server_port": 853,
+        "detour": "proxy",
+        "tls": {
+          "enabled": true,
+          "server_name": "dns.google"
+        }
       }
     ],
-    "strategy": "prefer_ipv4",
+    "strategy": "ipv4_only",
     "rules": [
       {
         "action": "reject",
         "rule_set": [
           "geosite-category-ads-all"
-        ]
-      },
-      {
-        "server": "local",
-        "rule_set": [
-          "geosite-cn",
-          "geosite-geolocation-cn"
         ]
       }
     ],
@@ -40,7 +33,8 @@
       "type": "tun",
       "tag": "tun-in",
       "address": [
-        "172.18.0.1/30"
+        "172.18.0.1/30",
+        "fdfe:dcba:9876::1/126"
       ],
       "mtu": 1400,
       "auto_route": true,
@@ -147,8 +141,12 @@
   ],
   "route": {
     "auto_detect_interface": true,
-    "default_domain_resolver": "local",
+    "default_domain_resolver": "remote",
     "rules": [
+      {
+        "port": 53,
+        "action": "hijack-dns"
+      },
       {
         "action": "sniff"
       },
