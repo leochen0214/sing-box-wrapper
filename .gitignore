@@ -26,6 +26,11 @@ sub.json
 .sb-profiles.json
 .sb-config-*.json
 cache.db
+.cdn-results.json
+.cdn-switch.json
+.sb-state.lock/
+.sb-state.guard
+.sb-lock-build-*/
 
 # CDN 优选缓存
 cdn-ips.txt
@@ -51,3 +56,4 @@ __pycache__/
 # IDE
 .idea/
 .vscode/
+docs

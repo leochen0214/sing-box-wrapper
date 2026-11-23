@@ -489,14 +489,10 @@ def cmd_cdn_current(base_config: str) -> None:
 
 
 def cmd_cdn_set_ip(base_config: str, ip: str) -> None:
-    with open(base_config) as f:
-        c = json.load(f)
-    for ob in c['outbounds']:
-        if ob.get('tag') == 'proxy-cdn':
-            ob['server'] = ip
-            break
-    with open(base_config, 'w') as f:
-        json.dump(c, f, indent=2, ensure_ascii=False)
+    # Legacy internal entry point must not bypass full verification/rollback.
+    from cdn import main as cdn_main
+    raise SystemExit(cdn_main(['--root', os.path.dirname(os.path.abspath(__file__)),
+                              '--config', os.path.abspath(base_config), 'set', ip]))
 
 
 CDN_FALLBACK_IPS = (

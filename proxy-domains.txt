@@ -30,10 +30,14 @@ cdn.usefathom.com
 chatgpt.com
 openai.com
 
-# Google / Antigravity：账号登录、Google API（含安全浏览与客户端服务）和 IDE
+# Google / Gmail / Antigravity：登录、邮箱、API、字体、图片和 IDE
+# geosite-cn 含 fonts.gstatic.com、www.gstatic.com 等域名，需优先代理以免误走直连
+google.com
+gmail.com
+googlemail.com
+gstatic.com
+googleusercontent.com
 googleapis.com
-accounts.google.com
-oauth2.googleapis.com
 antigravity.google
 
 # YouTube：网站与视频资源

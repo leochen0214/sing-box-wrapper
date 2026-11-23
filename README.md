@@ -106,7 +106,8 @@ sb tun                       # tun 模式，全局接管（sb 内部会对 sing-
 >
 > ```bash
 > sb cdn install               # 仅首次：安装 CloudflareSpeedTest
-> sb cdn ip                    # 优选 Cloudflare IP（写入 config.json）
+> sb cdn ip                    # 扫描并完整验证候选
+> sb cdn set 1                 # 重新验证并应用列表第 1 个 IP
 > sb select proxy-cdn          # 切到 CDN 节点
 > sb stop && sb                # 重启生效
 > ```
@@ -119,7 +120,7 @@ sb tun                       # tun 模式，全局接管（sb 内部会对 sing-
 
 | tag | 协议 | 连接方式 | 特点 |
 |------|-----------|---------|------|
-| `proxy-cdn` ⭐ | VLESS over Cloudflare WebSocket | CDN 中继 | **日常推荐**：抗封锁，IP 被封一键 `sb cdn ip` 切换 |
+| `proxy-cdn` ⭐ | VLESS over Cloudflare WebSocket | CDN 中继 | `sb cdn ip` 完整检测，`sb cdn set` 验证后切换 |
 | `proxy-reality` | VLESS Reality | 直连 VPS:443 | XTLS Vision，性能最好（VPS IP 没被封时延迟最低） |
 | `proxy-shadowtls` | ShadowTLS v3 + Shadowsocks | 直连 VPS:443 | 伪装 TLS 握手，抗检测的备选 |
 
@@ -131,6 +132,46 @@ sb select auto               # 切回 urltest 自动选最快
 
 sb stop && sb                # 切换后重启生效
 ```
+
+### A.4.1 CDN 完整验证与切换
+
+```bash
+sb cdn test                  # 当前 IP：TCP、TLS/WS、实际代理请求、加密 DNS
+sb cdn test 104.29.111.30     # 检测指定 IP，不修改配置
+sb cdn ip                    # 扫描并完整验证候选，只推荐，不自动切换
+sb cdn list                  # 查看时间、通过率、完整请求耗时及历史结果
+sb cdn set 1                 # 重新验证列表第 1 个 IP，通过后应用
+sb cdn set 104.29.111.30      # 指定 IP 同样需要重新验证
+sb cdn ip --apply            # 当前节点失败时允许切换；当前健康则保留
+sb cdn recover               # 恢复中断或未完成的切换事务
+```
+
+默认检测 3 轮，至少 2 轮成功且最后一轮成功才允许切换。每轮要求配置中的加密 DNS 查询成功，并且 Google `generate_204`（HTTP 204）或 Cloudflare `cdn-cgi/trace`（HTTP 200 且含 `ip=` 行）至少一个达到预期。禁止用重定向、挑战页面或关闭证书验证来通过检测。WebSocket 101 只是中间结果，不能代替 VLESS 认证和真实转发。
+
+检测使用独立本机高端口的临时实例，不改变系统代理/DNS，不创建 TUN。mixed 下保留 cfst 做 TCP 粗筛；TUN 下因 cfst 2.3.4 不支持绑定出口，改用绑定物理接口的 TCP 粗筛，避免经旧节点绕行。最终只按完整验证结果准入，超过 300ms 的当前节点也会单独验证。
+
+`cdn ip` 与旧版相比默认不再自动切换；未验证或失败的候选不进入 `cdn-ips.txt`。列表第二列为成功完整请求的耗时中位数（毫秒），不再是 TCP 握手延迟。`.cdn-results.json` 保存详细历史状态，不能替代切换前新验证。
+
+应用前检查配置和正式实例是否变化，加锁并备份；通过 `SIGHUP` 重载后，在正式实例中创建临时专用入口，强制经过新 CDN 出站和对应加密 DNS 复测，随后移除这些入口。不改变 selector 的协议选择。重载会短暂重建连接，可能中断现有请求。任一步失败则恢复原配置并验证恢复；恢复进程退出时会恢复系统 DNS。若自动恢复未完成，会保留 `.cdn-switch.json` 与原 DNS 恢复记录，运行 `sb cdn recover` 继续恢复，或运行 `sb stop` 恢复原配置并停止。
+
+使用 `-c` 时必须对应当前运行配置；实例未运行时只保存已验证的基础配置，不启动服务。回滚备份包含凭据，位于 `backups/cdn-switch-*`，应保持私有。
+
+可选的 `cdn-settings.json` 支持以下设置（省略时使用默认值）：
+
+```json
+{
+  "connect_timeout": 3,
+  "request_timeout": 8,
+  "rounds": 3,
+  "parallel": 3,
+  "limit": 8,
+  "dns_name": "www.apple.com"
+}
+```
+
+`parallel` 最大为 3；`limit` 是新候选的完整验证数量，当前 IP 始终额外验证。也可用 `targets` 配置 HTTPS 目标列表，每项包含 `url`、预期 `status` 和可选的 `contains`。检测依赖 Python 3、curl 和 sing-box 1.13.3 兼容字段，不需要额外 Python 包。
+
+验证命令：`python3 -m unittest discover -s tests -v`；真实线路集成测试：`python3 tests/integration_cdn.py`。后者需要可用的第二个 CDN IP，使用临时配置和本机端口；root 下会额外验证关闭自动路由的 TUN 配置，不修改主机默认路由、系统代理或系统 DNS。
 
 ### A.5 多 VPS 切换（进阶）
 
@@ -180,14 +221,14 @@ iPhone：Profiles → New Profile → Type: **Remote** → 粘贴 URL → 保存
 ```bash
 sb check                     # 检测当前 VPS IP 是否被封
 sb cdn install               # 首次：安装 CloudflareSpeedTest（测 200+ IP）
-sb cdn ip                    # 测试 Cloudflare IP 延迟，自动选最优（写入 config.json）
+sb cdn ip                    # 扫描并完整验证候选，默认不切换
 sb cdn list                  # 查看已优选的可用 IP 列表
-sb cdn test [IP|N]           # 复测当前/指定 IP 延迟（5 次 TCP 握手，验证丢包）
+sb cdn test [IP|N]            # 完整验证当前/指定 IP 的代理请求与加密 DNS
 sb cdn set <IP|N>            # 手动切到指定 IP 或第 N 个
 sb stop && sb                # 重启生效
 ```
 
-`sb cdn ip` 优先使用 CloudflareSpeedTest（cfst）测试 200+ 个 IP，未安装时 fallback 到 curl 基础测速（~16 个 IP）。`sb cdn test` 用于快速复测单个 IP 的稳定性（某些网络下 CDN IP 会被间歇性丢包，用这条筛掉）。
+`sb cdn ip` 在 mixed 模式优先使用 CloudflareSpeedTest（cfst）做 TCP 粗筛；未安装或运行于 TUN 时使用绑定物理接口的 TCP 探测。候选随后进行完整代理请求和加密 DNS 验证，只有通过的 IP 才进入可用列表。
 
 安装和升级从 [CloudflareSpeedTest 官方发布](https://github.com/XIU2/CloudflareSpeedTest/releases) 下载：
 
@@ -202,7 +243,7 @@ sb cdn update v2.3.5        # 安装指定版本，也可用于回退
 只更新可执行文件，保留 `ip.txt`、`ipv6.txt`、`cdn-ips.txt` 和代理配置，当前 sb 无需重启。
 上述安装维护命令也可在尚未生成 `config.json` 时使用。
 
-如果当前 IP 突然变慢/断流，最快的应急路径：`sb cdn ip` → `sb stop && sb`。
+如果当前 IP 断流，可运行 `sb cdn ip --apply`：验证候选后切换并复测，失败则回滚；当前节点健康时保留。
 
 ---
 
@@ -328,7 +369,7 @@ sb serve [name]                   # 起临时 HTTP 服务供 iPhone 拉取
 
 # 维护
 sb check [IP]                     # 检测 IP 是否被封
-sb cdn [ip|list|set|test|install] # CDN IP 优选（启用中转用 sb select proxy-cdn）
+sb cdn [ip|list|set|test|recover|install|update|version] # CDN 完整验证及测速工具维护
 sb log [level]                    # 日志级别（info/warn/error/debug）
 sb update                         # 更新 geosite/geoip 规则集
 ```

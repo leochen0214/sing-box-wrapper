@@ -318,14 +318,14 @@ class EnvSyncTests(unittest.TestCase):
                 self.assertEqual(json.loads(run.read_text())['outbounds'][1]['server'], NEW_IP)
 
     def shell_fixture(self):
-        for name in ('sb', 'lib.py'):
+        for name in ('sb', 'lib.py', 'cdn.py'):
             shutil.copy2(REPO / name, self.root / name)
         commands = self.root / 'bin'
         commands.mkdir()
         scripts = {
             'uname': 'echo Linux',
             'ip': 'echo "default via 192.0.2.1 dev en0"',
-            'ps': 'echo ps >> "$GUARD_MARKER"; exit 1',
+            'ps': 'if [ "$1" = "-ww" ]; then exec /bin/ps "$@"; fi; echo ps >> "$GUARD_MARKER"; exit 1',
             'pgrep': 'echo pgrep >> "$GUARD_MARKER"; exit 1',
             'networksetup': 'echo networksetup >> "$GUARD_MARKER"; exit 1',
         }

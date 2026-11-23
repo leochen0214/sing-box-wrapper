@@ -290,21 +290,9 @@ current_mode() { [ -f "$MODE_FILE" ] && cat "$MODE_FILE"; }
 # ps -p 能跨 UID 检测进程存在；kill -0 对 root 进程从用户态会返回 EPERM 被误判为不存在
 pid_alive() { [ -n "$1" ] && ps -p "$1" >/dev/null 2>&1; }
 
-# 按命令开头匹配，兼容绝对路径启动，排除 sudo/env 等父进程。
-sing_box_pid() { pgrep -f '^([^[:space:]]*/)?sing-box[[:space:]]+run([[:space:]]|$)' 2>/dev/null | head -1; }
-
-# 找到活着的 sing-box PID：PID 文件优先（记录的是我们这次启动的进程），不活就兜底到 pgrep
-# 输出 PID 到 stdout，找不到输出空；主要给 is_running / stop_singbox 共用
-find_singbox_pid() {
-    local pid
-    pid=$(current_pid)
-    if pid_alive "$pid"; then
-        echo "$pid"
-        return 0
-    fi
-    pid=$(sing_box_pid)
-    [ -n "$pid" ] && echo "$pid"
-}
+# 只识别使用本目录正式运行配置的实例，排除 CDN 临时探测进程。
+sing_box_pid() { python3 "$DIR/cdn.py" internal pid "$DIR"; }
+find_singbox_pid() { sing_box_pid; }
 
 is_running() { [ -n "$(find_singbox_pid)" ]; }
 
@@ -344,16 +332,6 @@ curl_proxy_arg() {
     local port
     port=$(awk '/"type": "mixed"/{f=1} f && /listen_port/{gsub(/[^0-9]/,"");print;exit}' "$BASE_CONFIG" 2>/dev/null)
     [ -n "$port" ] && echo "-x http://127.0.0.1:$port"
-}
-
-# 输入为 1..99 → 读 cdn-ips.txt 第 N 行第 1 列；否则原样返回
-resolve_cdn_target() {
-    local input="$1" line
-    if [[ "$input" =~ ^[0-9]+$ ]] && [ "$input" -le 99 ]; then
-        line=$(sed -n "${input}p" "$CDN_IPS_FILE" 2>/dev/null)
-        [ -n "$line" ] && input=$(awk '{print $1}' <<<"$line")
-    fi
-    echo "$input"
 }
 
 # 安装、升级和查看 cfst 版本不依赖代理配置，也不切换正在运行的代理。
@@ -425,6 +403,19 @@ show_status() {
 }
 
 CMD="${1:-mixed}"
+
+# 与 CDN 提交共享短期状态锁。exec 重启沿用相同 PID，允许锁重入。
+release_state_lock() { python3 "$DIR/cdn.py" internal unlock "$DIR" "$$"; }
+case "$CMD" in
+    mixed|tun|claude|stop|select|log|init|import|sub|update)
+        python3 "$DIR/cdn.py" internal lock "$DIR" "$$"
+        trap release_state_lock EXIT
+        if [ -f "$DIR/.cdn-switch.json" ] && [ "$CMD" != "stop" ]; then
+            echo "Error: 存在未完成的 CDN 切换，请先运行 sb cdn recover（或 sb stop）" >&2
+            exit 1
+        fi
+        ;;
+esac
 
 # sb init 子命令：从模板 + .env 生成配置
 _sb_init() {
@@ -543,6 +534,7 @@ case "$CMD" in
             disable_system_proxy
         fi
         stop_singbox
+        python3 "$DIR/cdn.py" internal cancel-switch "$DIR"
         rm -f "$MODE_FILE" "$LAST_CONFIG_FILE"
         echo "已停止"
         exit 0
@@ -605,279 +597,11 @@ case "$CMD" in
         ;;
     cdn)
         action="${2:-}"
-        CDN_IPS_FILE="$DIR/cdn-ips.txt"
-        CFST="$DIR/cfst"
-        # 读取当前 proxy-cdn IP 和域名
-        IFS=' ' read -r _cdn_current_ip _cdn_domain < <(lib cdn-current "$BASE_CONFIG")
-
-        # 测试单个 IP 的 WebSocket 连通性，输出 "HTTP状态码 耗时秒"
-        _cdn_test_ip() {
-            curl -s -o /dev/null -w "%{http_code} %{time_total}" \
-                --resolve "$_cdn_domain:443:$1" \
-                --noproxy '*' --max-time 5 \
-                -H "Upgrade: websocket" -H "Connection: Upgrade" \
-                -H "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==" \
-                -H "Sec-WebSocket-Version: 13" \
-                "https://$_cdn_domain/ws" 2>/dev/null || echo "000 99.000"
-        }
-        # cfst 的延迟测速是 TCPing（未加 -httping），只验 TCP 握手。虽然 -dn 默认会对
-        # 延迟最低的 10 个做下载测速（那一步会建 TLS），但 -url 指向的 /ws 没有内容体
-        # 可下载，好坏 IP 的下载速度一律是 0.00 —— speed 字段在这里没有任何区分力，
-        # 想靠 -sl 过滤会把所有 IP 一起干掉。
-        # 于是"TCP 握手成功、TLS ClientHello 之后被 RST"的 IP 无从发现，而这类 IP
-        # 恰恰回得最快，会排到列表最前面被选中，表现为 DNS 全部 connection reset。
-        # 对延迟最低的前 N 个补一次真实 WS 握手，把握手不通的剔除。
-        CDN_VERIFY_TOP=12
-        _cdn_verify_top() {
-            local file="$1" tmp_dir ip ms code t kept=0 dropped=0
-            [ -s "$file" ] || return 0
-            echo "复验 TLS/WS 握手（前 $CDN_VERIFY_TOP 个）..." >&2
-            tmp_dir=$(mktemp -d)
-            while read -r ip ms; do
-                [ -n "$ip" ] || continue
-                ( _cdn_test_ip "$ip" > "$tmp_dir/$ip" ) &
-            done < <(head -n "$CDN_VERIFY_TOP" "$file")
-            wait
-            : > "$tmp_dir/keep"
-            while read -r ip ms; do
-                [ -n "$ip" ] || continue
-                # 前 N 个之外没有探测结果文件，原样保留
-                if [ -f "$tmp_dir/$ip" ]; then
-                    read -r code t < "$tmp_dir/$ip"
-                    # 只认"握手是否完成"，不认具体状态码：服务端将来改了 /ws 的行为
-                    # （400/403/101 都可能）也不会被误杀，只有 000 才是链路不通。
-                    if [ "$code" = "000" ]; then
-                        printf "  %-18s ✗ TLS 握手失败，剔除\n" "$ip" >&2
-                        dropped=$((dropped + 1))
-                        continue
-                    fi
-                    printf "  %-18s ✓ %s\n" "$ip" "$code" >&2
-                fi
-                echo "$ip $ms" >> "$tmp_dir/keep"
-                kept=$((kept + 1))
-            done < "$file"
-            if [ "$kept" -eq 0 ]; then
-                # 全军覆没多半是本机断网/域名解析挂了，而不是这批 IP 真的都坏了。
-                # 此时剔空列表会让 sb cdn ip 无 IP 可选，宁可保留原样交给人判断。
-                echo "警告：所有 IP 握手均失败（疑似本机网络异常），保留原列表未剔除" >&2
-            else
-                mv "$tmp_dir/keep" "$file"
-                [ "$dropped" -gt 0 ] && echo "已剔除 $dropped 个 TCP 通但 TLS 被重置的 IP" >&2
-            fi
-            rm -rf "$tmp_dir"
-        }
-
-        # 并行测试所有 IP，结果保存到 cdn-ips.txt，最优 IP 写入 stdout
-        _cdn_test_all() {
-            # 优先使用 CloudflareSpeedTest（覆盖更多 IP，更精准）
-            if [ -x "$CFST" ]; then
-                echo "使用 CloudflareSpeedTest 测速..." >&2
-                local tmp_csv
-                tmp_csv=$(mktemp /tmp/cfst.XXXXXX)
-                ( cd "$DIR" && "$CFST" -url "https://$_cdn_domain/ws" -tl 300 -sl 0 -n 200 -t 4 -p 10 -o "$tmp_csv" ) >&2 2>&1
-                : > "$CDN_IPS_FILE"
-                local best_ip="" best_ms=99999
-                while IFS=',' read -r ip sent recv loss delay speed; do
-                    [ "$ip" = "IP 地址" ] || [ "$ip" = "IP" ] && continue
-                    [ -z "$ip" ] && continue
-                    local ms
-                    ms=$(printf "%.0f" "$delay" 2>/dev/null)
-                    [ -z "$ms" ] || [ "$ms" -le 0 ] 2>/dev/null && continue
-                    printf "  %-18s ✓  %dms\n" "$ip" "$ms" >&2
-                    echo "$ip $ms" >> "$CDN_IPS_FILE"
-                    if [ "$ms" -lt "$best_ms" ]; then
-                        best_ip="$ip"; best_ms="$ms"
-                    fi
-                done < "$tmp_csv"
-                rm -f "$tmp_csv"
-                # cfst -n 200 是从 Cloudflare 全段随机抽 IP，当前 IP 大概率没被抽到。
-                # 没抽到就单独补测一次，避免"明明能用却被判不可用 → 误切走"。
-                # 判定门槛与主测速一致（-tl 300），> 300ms 仍判不可用。
-                if [ -n "$_cdn_current_ip" ] \
-                    && ! awk -v ip="$_cdn_current_ip" '$1==ip{f=1;exit} END{exit !f}' "$CDN_IPS_FILE"; then
-                    echo "补测当前 IP $_cdn_current_ip..." >&2
-                    local tmp_csv2 ms2
-                    tmp_csv2=$(mktemp /tmp/cfst-cur.XXXXXX)
-                    ( cd "$DIR" && "$CFST" -ip "$_cdn_current_ip" -url "https://$_cdn_domain/ws" \
-                        -tl 300 -sl 0 -t 4 -p 0 -dn 0 -o "$tmp_csv2" ) >&2 2>&1
-                    while IFS=',' read -r ip sent recv loss delay _; do
-                        [ "$ip" = "IP 地址" ] || [ "$ip" = "IP" ] && continue
-                        [ -z "$ip" ] && continue
-                        ms2=$(printf "%.0f" "$delay" 2>/dev/null)
-                        [ -z "$ms2" ] || [ "$ms2" -le 0 ] 2>/dev/null && continue
-                        printf "  %-18s ✓  %dms (补测)\n" "$ip" "$ms2" >&2
-                        echo "$ip $ms2" >> "$CDN_IPS_FILE"
-                        if [ "$ms2" -lt "$best_ms" ]; then
-                            best_ip="$ip"; best_ms="$ms2"
-                        fi
-                        break
-                    done < "$tmp_csv2"
-                    rm -f "$tmp_csv2"
-                fi
-                sort -t' ' -k2 -n -o "$CDN_IPS_FILE" "$CDN_IPS_FILE"
-                # 复验会剔除 IP，best_ip 必须在剔除之后重算 —— 否则可能仍指向刚被剔掉的那个
-                _cdn_verify_top "$CDN_IPS_FILE"
-                best_ip=$(awk 'NR==1{print $1}' "$CDN_IPS_FILE")
-                best_ms=$(awk 'NR==1{print $2}' "$CDN_IPS_FILE")
-                [ -n "$best_ip" ] && echo "$best_ip $best_ms"
-                return 0
-            fi
-            # Fallback：curl 方式测试（仅 ~16 个 IP）
-            local cf_ips tmp_dir
-            echo "获取 Cloudflare IP 列表..." >&2
-            cf_ips=$(lib cdn-fetch-ips)
-            case " $cf_ips " in
-                *" $_cdn_current_ip "*) ;;
-                *) cf_ips="$_cdn_current_ip $cf_ips" ;;
-            esac
-            echo "测试 $(echo "$cf_ips" | wc -w | tr -d ' ') 个 IP 延迟...（安装 cfst 可测更多 IP: sb cdn install）" >&2
-            tmp_dir=$(mktemp -d)
-            for ip in $cf_ips; do
-                ( _cdn_test_ip "$ip" > "$tmp_dir/$ip" ) &
-            done
-            wait
-            : > "$CDN_IPS_FILE"
-            local best_ip="" best_ms=99999
-            for ip in $cf_ips; do
-                [ -f "$tmp_dir/$ip" ] || continue
-                read -r code t < "$tmp_dir/$ip"
-                local ms
-                ms=$(awk "BEGIN{printf \"%d\", $t * 1000}")
-                if [ "$code" != "000" ]; then
-                    printf "  %-18s ✓  %dms\n" "$ip" "$ms" >&2
-                    echo "$ip $ms" >> "$CDN_IPS_FILE"
-                    if [ "$ms" -lt "$best_ms" ]; then
-                        best_ip="$ip"; best_ms="$ms"
-                    fi
-                else
-                    printf "  %-18s ✗\n" "$ip" >&2
-                fi
-            done
-            rm -rf "$tmp_dir"
-            sort -t' ' -k2 -n -o "$CDN_IPS_FILE" "$CDN_IPS_FILE"
-            [ -n "$best_ip" ] && echo "$best_ip $best_ms"
-        }
-
-        if [ "$action" = "ip" ]; then
-            echo "当前 CDN IP: $_cdn_current_ip"
-            result=$(_cdn_test_all)
-            best_ip=$(echo "$result" | awk '{print $1}')
-            best_ms=$(echo "$result" | awk '{print $2}')
-            if [ -z "$best_ip" ]; then
-                echo "所有 IP 均不可用"
-                exit 1
-            fi
-            count=$(wc -l < "$CDN_IPS_FILE" | tr -d ' ')
-            echo "已保存 $count 个可用 IP → cdn-ips.txt"
-            cur_ms=$(awk -v ip="$_cdn_current_ip" '$1==ip{print $2}' "$CDN_IPS_FILE")
-            if [ -z "$cur_ms" ]; then
-                echo "当前 $_cdn_current_ip 不可用！"
-                lib cdn-set-ip "$BASE_CONFIG" "$best_ip"
-                echo "已切换: $_cdn_current_ip → $best_ip (${best_ms}ms)"
-                restart_running_mode
-            elif [ "$best_ip" = "$_cdn_current_ip" ]; then
-                echo "当前 $_cdn_current_ip 已是最优 (${cur_ms}ms)"
-            else
-                echo "当前: $_cdn_current_ip (${cur_ms}ms)  最优: $best_ip (${best_ms}ms)"
-                echo "如需切换: sb cdn set $best_ip"
-            fi
-            exit 0
+        if [ -z "$action" ]; then
+            exec python3 "$DIR/cdn.py" --help
         fi
-        if [ "$action" = "list" ]; then
-            if [ ! -f "$CDN_IPS_FILE" ] || [ ! -s "$CDN_IPS_FILE" ]; then
-                echo "无保存的 IP，先运行: sb cdn ip"
-                exit 1
-            fi
-            echo "当前: $_cdn_current_ip"
-            echo "可用 IP（按延迟排序）:"
-            i=1
-            while read -r ip ms; do
-                mark=""
-                [ "$ip" = "$_cdn_current_ip" ] && mark=" ←"
-                printf "  %d) %-18s %sms%s\n" "$i" "$ip" "$ms" "$mark"
-                i=$((i + 1))
-            done < "$CDN_IPS_FILE"
-            exit 0
-        fi
-        if [ "$action" = "set" ]; then
-            target="${3:-}"
-            if [ -z "$target" ]; then
-                echo "用法: sb cdn set <IP 或序号>"
-                exit 1
-            fi
-            target=$(resolve_cdn_target "$target")
-            if [ "$target" = "$_cdn_current_ip" ]; then
-                echo "当前已是 $target"
-            else
-                lib cdn-set-ip "$BASE_CONFIG" "$target"
-                echo "已更新: $_cdn_current_ip → $target"
-                restart_running_mode
-            fi
-            exit 0
-        fi
-        if [ "$action" = "test" ]; then
-            target="${3:-$_cdn_current_ip}"
-            target=$(resolve_cdn_target "$target")
-            if [ -z "$target" ]; then
-                echo "无目标 IP，用法: sb cdn test [IP|序号]"
-                exit 1
-            fi
-            echo "测试 $target (5 次 TCP 握手)..."
-            if [ -x "$CFST" ]; then
-                tmp_csv=$(mktemp /tmp/cfst-test.XXXXXX.csv)
-                ( cd "$DIR" && "$CFST" -ip "$target" -t 5 -tl 9999 -sl 0 -p 0 -dn 0 -o "$tmp_csv" ) >/dev/null 2>&1
-                parsed=0
-                while IFS=',' read -r ip sent recv loss delay _; do
-                    [ "$ip" = "IP 地址" ] || [ "$ip" = "IP" ] && continue
-                    [ -z "$ip" ] && continue
-                    printf "  %-18s 发送: %s  接收: %s  丢包: %s  平均: %sms\n" \
-                        "$ip" "$sent" "$recv" "$loss" "$delay"
-                    parsed=1
-                done < "$tmp_csv"
-                rm -f "$tmp_csv"
-                [ "$parsed" = "0" ] && echo "  $target  全部超时"
-            else
-                sent=5; recv=0; total_ms=0; min_ms=99999; max_ms=0
-                for i in 1 2 3 4 5; do
-                    t=$(curl -s -o /dev/null -w "%{time_connect}" \
-                        --resolve "$_cdn_domain:443:$target" \
-                        --noproxy '*' --connect-timeout 3 --max-time 4 \
-                        "https://$_cdn_domain/" 2>/dev/null)
-                    ms=$(lib cdn-ms "$t")
-                    if [ "${ms:-0}" -gt 0 ] 2>/dev/null; then
-                        recv=$((recv + 1))
-                        total_ms=$((total_ms + ms))
-                        [ "$ms" -lt "$min_ms" ] && min_ms=$ms
-                        [ "$ms" -gt "$max_ms" ] && max_ms=$ms
-                        printf "  [%d/5] %dms\n" "$i" "$ms"
-                    else
-                        printf "  [%d/5] 超时\n" "$i"
-                    fi
-                done
-                if [ "$recv" -gt 0 ]; then
-                    avg=$((total_ms / recv))
-                    loss=$(( (sent - recv) * 100 / sent ))
-                    printf "%-18s 发送: %d  接收: %d  丢包: %d%%  平均: %dms  (最小: %dms  最大: %dms)\n" \
-                        "$target" "$sent" "$recv" "$loss" "$avg" "$min_ms" "$max_ms"
-                else
-                    printf "%-18s 全部超时 (5/5)\n" "$target"
-                fi
-            fi
-            exit 0
-        fi
-        echo "CDN IP: $_cdn_current_ip  域名: $_cdn_domain"
-        echo "用法: sb cdn [ip|list|set|test|install|update|version]"
-        echo "  ip             测试 Cloudflare IP 并保存可用列表"
-        echo "  list           查看已保存的可用 IP"
-        echo "  set <IP|N>     切换到指定 IP 或第 N 个（序号来自 list）"
-        echo "  test [IP|N]    测试当前或指定 IP 延迟（5 次 TCP 握手）"
-        echo "  install        安装 CloudflareSpeedTest（测更多 IP，更精准）"
-        echo "  update [版本]  升级到最新版本，或安装指定版本（如 v2.3.5）"
-        echo "  version        查看本机 CloudflareSpeedTest 版本"
-        echo ""
-        echo "启用 CDN 中转: sb select proxy-cdn"
-        [ -x "$CFST" ] && echo "[cfst 已安装]" || echo "[cfst 未安装，使用 curl 基础测速]"
-        exit 0
+        exec python3 "$DIR/cdn.py" --root "$DIR" --config "$BASE_CONFIG" \
+            --interface "${DEFAULT_IFACE:-}" "${@:2}"
         ;;
     check)
         target="${2:-}"
@@ -1057,7 +781,7 @@ http.createServer((req, res) => {
         echo "  status         查看运行状态"
         echo "  env [on|off]   输出代理 export 语句（Linux 用：eval \"\$(sb env on)\"）"
         echo "  log [level]    切换日志级别（info/warn/error/debug），运行中自动重启"
-        echo "  cdn [ip|list|set|test|install|update|version]  优选 IP / 管理测速工具"
+        echo "  cdn [ip|list|set|test|recover|install|update|version]  完整验证 CDN / 管理测速工具"
         echo "  check [IP]     检测 IP 是否被封（默认使用配置中的 VPS IP）"
         echo "  update         更新规则集（geosite/geoip）"
         exit 1
@@ -1076,7 +800,6 @@ if [ "$CMD" = "tun" ] || $USE_LOCAL_DNS; then
     ROOT_REQUIRED=true
     sudo -v || { echo "TUN 或本机 DNS 53 端口需要 sudo 权限"; exit 1; }
 fi
-
 
 # 如果已在运行，先停掉
 if is_running; then
@@ -1106,8 +829,10 @@ fi
 # trap 必须在启动 sing-box 之前就装好，否则启动后、trap 前那段窗口里按 Ctrl+C
 # bash 会直接退出（SIGINT 默认动作），sing-box 变成孤儿
 cleanup() {
+    python3 "$DIR/cdn.py" internal lock "$DIR" "$$" || exit 1
     mode_is_proxy && disable_system_proxy
     stop_singbox
+    python3 "$DIR/cdn.py" internal cancel-switch "$DIR"
     rm -f "$MODE_FILE" "$LAST_CONFIG_FILE"
     echo "已停止"
     exit 0
@@ -1134,9 +859,8 @@ done
 if [ -n "$sb_pid" ]; then
     echo "$sb_pid" > "$PID_FILE"
 else
-    # fallback: 用 $!（可能是 sudo 的 PID，勉强用）
-    echo $! > "$PID_FILE"
-    sb_pid=$!
+    echo "Error: 无法确认正式 sing-box 进程，拒绝记录 sudo 或探测进程的 PID" >&2
+    cleanup
 fi
 
 if pid_alive "$sb_pid"; then
@@ -1153,8 +877,20 @@ fi
 
 # wait 只能等待当前 shell 的子进程；TUN 模式下 sing-box 是 sudo 的子进程
 # 捕获 PID 一次，避免循环中重复 cat PID 文件
+release_state_lock
 _wait_pid="$sb_pid"
-while pid_alive "$_wait_pid"; do
+while :; do
+    if pid_alive "$_wait_pid"; then
+        sleep 1
+        continue
+    fi
+    # 切换失败时由事务恢复进程；等待期间不恢复系统 DNS。
+    _replacement=$(sing_box_pid)
+    if [ -n "$_replacement" ]; then
+        _wait_pid="$_replacement"
+        continue
+    fi
+    [ -f "$DIR/.cdn-switch.json" ] || break
     sleep 1
 done
 
