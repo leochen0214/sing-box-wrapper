@@ -33,7 +33,17 @@ class CfstInstallTests(unittest.TestCase):
         curl = commands / 'curl'
         curl.write_text(
             f'#!{sys.executable}\nimport os,pathlib,shutil,sys\n'
-            'pathlib.Path(os.environ["CFST_CURL_LOG"]).write_text(sys.argv[-1])\n'
+            'url = sys.argv[-1]\n'
+            'with open(os.environ["CFST_CURL_LOG"], "a") as log: log.write(url + "\\n")\n'
+            'if url.startswith("https://api.github.com/"):\n'
+            '    if os.environ.get("CFST_API_FAIL"): sys.exit(int(os.environ["CFST_API_FAIL"]))\n'
+            '    print(os.environ.get("CFST_API_RESPONSE", \'{"tag_name":"v2.3.5","draft":false,"prerelease":false}\'))\n'
+            '    sys.exit(0)\n'
+            'if url.endswith("/releases/latest"):\n'
+            '    if os.environ.get("CFST_LATEST_FAIL"): sys.exit(int(os.environ["CFST_LATEST_FAIL"]))\n'
+            '    print(os.environ.get("CFST_LATEST_URL",\n'
+            '        "https://github.com/XIU2/CloudflareSpeedTest/releases/tag/v2.3.5"), end="")\n'
+            '    sys.exit(0)\n'
             'if os.environ.get("CFST_CURL_FAIL"): sys.exit(22)\n'
             'shutil.copyfile(os.environ["CFST_ARCHIVE"],sys.argv[sys.argv.index("-o")+1])\n')
         curl.chmod(0o755)
@@ -77,7 +87,10 @@ class CfstInstallTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.target.read_bytes(), binary('v2.3.5'))
         self.assertTrue(os.access(self.target, os.X_OK))
-        self.assertTrue((self.root / 'curl.log').read_text().endswith('/latest/download/cfst_darwin_arm64.zip'))
+        self.assertEqual((self.root / 'curl.log').read_text().splitlines(), [
+            'https://github.com/XIU2/CloudflareSpeedTest/releases/latest',
+            'https://github.com/XIU2/CloudflareSpeedTest/releases/download/v2.3.5/cfst_darwin_arm64.zip',
+        ])
         for name, content in before.items():
             self.assertEqual((self.root / name).read_bytes(), content)
 
@@ -108,12 +121,101 @@ class CfstInstallTests(unittest.TestCase):
         self.assertEqual(self.target.read_bytes(), binary('v2.3.3'))
         self.assertIn('/download/v2.3.3/', (self.root / 'curl.log').read_text())
 
-    def test_same_version_does_not_replace_binary(self):
-        self.make_archive('v2.3.4')
+    def test_same_latest_version_does_not_download_or_replace_binary(self):
+        self.env['CFST_LATEST_URL'] = 'https://github.com/XIU2/CloudflareSpeedTest/releases/tag/v2.3.4'
+        self.env['CFST_CURL_FAIL'] = '1'
         before = self.target.stat().st_mtime_ns
         result = self.run_cdn('update')
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('无需下载', result.stdout)
         self.assertEqual(self.target.stat().st_mtime_ns, before)
+        self.assertEqual((self.root / 'curl.log').read_text().splitlines(), [
+            'https://github.com/XIU2/CloudflareSpeedTest/releases/latest',
+        ])
+
+    def test_repeated_update_only_downloads_once(self):
+        first = self.run_cdn('update')
+        self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        before = self.target.stat().st_mtime_ns
+        self.env['CFST_CURL_FAIL'] = '1'
+        second = self.run_cdn('update')
+        self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
+        self.assertEqual(self.target.stat().st_mtime_ns, before)
+        self.assertEqual((self.root / 'curl.log').read_text().splitlines(), [
+            'https://github.com/XIU2/CloudflareSpeedTest/releases/latest',
+            'https://github.com/XIU2/CloudflareSpeedTest/releases/download/v2.3.5/cfst_darwin_arm64.zip',
+            'https://github.com/XIU2/CloudflareSpeedTest/releases/latest',
+        ])
+
+    def test_same_pinned_version_never_accesses_network(self):
+        self.env.update(CFST_LATEST_FAIL='1', CFST_CURL_FAIL='1')
+        before = self.target.stat().st_mtime_ns
+        result = self.run_cdn('update', 'v2.3.4')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('无需下载', result.stdout)
+        self.assertEqual(self.target.stat().st_mtime_ns, before)
+        self.assertFalse((self.root / 'curl.log').exists())
+
+    def test_latest_lookup_failure_never_downloads_or_changes_binary(self):
+        self.env['CFST_API_FAIL'] = '28'
+        for url in (None, '', 'https://github.com/XIU2/CloudflareSpeedTest/releases/tag/unexpected',
+                    'https://example.com/XIU2/CloudflareSpeedTest/releases/tag/v2.3.5'):
+            with self.subTest(url=url):
+                self.env.pop('CFST_LATEST_FAIL', None)
+                if url is None:
+                    self.env['CFST_LATEST_FAIL'] = '1'
+                else:
+                    self.env['CFST_LATEST_URL'] = url
+                (self.root / 'curl.log').unlink(missing_ok=True)
+                before = self.target.stat().st_mtime_ns
+                result = self.run_cdn('update')
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(self.target.read_bytes(), binary('v2.3.4'))
+                self.assertEqual(self.target.stat().st_mtime_ns, before)
+                self.assertEqual((self.root / 'curl.log').read_text().splitlines(), [
+                    'https://github.com/XIU2/CloudflareSpeedTest/releases/latest',
+                    'https://api.github.com/repos/XIU2/CloudflareSpeedTest/releases/latest',
+                ])
+
+    def test_page_timeout_falls_back_to_api_without_redundant_download(self):
+        self.env['CFST_LATEST_FAIL'] = '28'
+        first = self.run_cdn('update')
+        self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        self.assertEqual(self.target.read_bytes(), binary('v2.3.5'))
+        before = self.target.stat().st_mtime_ns
+        self.env['CFST_CURL_FAIL'] = '1'
+        second = self.run_cdn('update')
+        self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
+        self.assertIn('无需下载', second.stdout)
+        self.assertEqual(self.target.stat().st_mtime_ns, before)
+        self.assertEqual((self.root / 'curl.log').read_text().splitlines(), [
+            'https://github.com/XIU2/CloudflareSpeedTest/releases/latest',
+            'https://api.github.com/repos/XIU2/CloudflareSpeedTest/releases/latest',
+            'https://github.com/XIU2/CloudflareSpeedTest/releases/download/v2.3.5/cfst_darwin_arm64.zip',
+            'https://github.com/XIU2/CloudflareSpeedTest/releases/latest',
+            'https://api.github.com/repos/XIU2/CloudflareSpeedTest/releases/latest',
+        ])
+
+    def test_invalid_api_response_cannot_trigger_a_download(self):
+        self.env['CFST_LATEST_FAIL'] = '28'
+        for response in ('invalid JSON', '{"message":"API rate limit exceeded"}',
+                         '{"tag_name":"v2.3.5","prerelease":true}',
+                         '{"tag_name":"v2.3.5","draft":true}',
+                         '{"tag_name":"unexpected"}', '[]'):
+            with self.subTest(response=response):
+                self.env['CFST_API_RESPONSE'] = response
+                (self.root / 'curl.log').unlink(missing_ok=True)
+                before = self.target.stat().st_mtime_ns
+                result = self.run_cdn('update')
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('版本检查失败', result.stdout)
+                self.assertNotIn('Traceback', result.stderr)
+                self.assertEqual(self.target.read_bytes(), binary('v2.3.4'))
+                self.assertEqual(self.target.stat().st_mtime_ns, before)
+                self.assertEqual((self.root / 'curl.log').read_text().splitlines(), [
+                    'https://github.com/XIU2/CloudflareSpeedTest/releases/latest',
+                    'https://api.github.com/repos/XIU2/CloudflareSpeedTest/releases/latest',
+                ])
 
     def test_download_extraction_and_validation_failures_preserve_old_binary(self):
         for failure in ('download', 'archive', 'binary', 'version'):
@@ -136,7 +238,7 @@ class CfstInstallTests(unittest.TestCase):
         result = self.run_cdn('update')
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.target.read_bytes(), binary('v2.3.5'))
-        self.assertTrue((self.root / 'curl.log').read_text().endswith('cfst_linux_amd64.tar.gz'))
+        self.assertTrue((self.root / 'curl.log').read_text().strip().endswith('cfst_linux_amd64.tar.gz'))
 
     def test_bad_version_or_architecture_fails_before_download(self):
         result = self.run_cdn('update', '../../wrong')

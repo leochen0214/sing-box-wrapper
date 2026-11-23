@@ -106,6 +106,30 @@ cfst_version() {
     "$1" -h 2>&1 | awk '/^CloudflareSpeedTest v[0-9]/{print $2}'
 }
 
+cfst_latest_version() {
+    local latest_url latest_version
+    # 元数据查询不在同一地址反复等待；页面失败时改查官方 API。
+    if latest_url=$(curl -q --http1.1 -fsSI --connect-timeout 4 --max-time 8 \
+        -o /dev/null -w '%{redirect_url}' \
+        "https://github.com/XIU2/CloudflareSpeedTest/releases/latest" 2>/dev/null); then
+        if [[ "$latest_url" =~ ^https://github\.com/XIU2/CloudflareSpeedTest/releases/tag/(v[0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+            echo "${BASH_REMATCH[1]}"
+            return 0
+        fi
+    fi
+    echo "GitHub 页面查询未成功，尝试官方 API..." >&2
+    if latest_version=$(curl -q --http1.1 -fsS --connect-timeout 4 --max-time 8 \
+        -H 'Accept: application/vnd.github+json' \
+        "https://api.github.com/repos/XIU2/CloudflareSpeedTest/releases/latest" 2>/dev/null \
+        | python3 -c 'import json,sys; r=json.load(sys.stdin); print(r.get("tag_name", "") if not r.get("draft") and not r.get("prerelease") else "")' 2>/dev/null); then
+        if [[ "$latest_version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "$latest_version"
+            return 0
+        fi
+    fi
+    return 1
+}
+
 manage_cfst() (
     # 子 shell 的清理 trap 只负责本次下载，不影响正在运行的 sb。
     action="$1"
@@ -137,16 +161,27 @@ manage_cfst() (
     asset=$(os_cfst_asset "$arch")
     [ -n "$asset" ] || { echo "不支持的系统: $OS"; exit 1; }
     if [ "$version" = "latest" ]; then
-        url="https://github.com/XIU2/CloudflareSpeedTest/releases/latest/download/$asset"
-    else
-        url="https://github.com/XIU2/CloudflareSpeedTest/releases/download/$version/$asset"
+        echo "检查 CloudflareSpeedTest 最新版本，当前: ${current:-未安装}..."
+        if ! version=$(cfst_latest_version); then
+            echo "版本检查失败：GitHub 页面和 API 均未返回有效版本，当前: ${current:-未安装}。"
+            echo "未下载发布包，原程序保持不变；稍后重试，或用 sb cdn update <版本> 安装指定版本。"
+            exit 1
+        fi
     fi
+    if [ "$version" = "$current" ]; then
+        echo "已是目标版本: ${current}，无需下载"
+        exit 0
+    fi
+    url="https://github.com/XIU2/CloudflareSpeedTest/releases/download/$version/$asset"
     tmp_dir=$(mktemp -d "$DIR/.cfst-install.XXXXXX")
     trap 'rm -rf "$tmp_dir"' EXIT
     trap 'exit 130' INT
     trap 'exit 143' TERM HUP
     echo "下载 CloudflareSpeedTest $version ($OS/$arch)，当前: ${current:-未安装}..."
-    curl -fL --connect-timeout 10 --max-time 120 --retry 2 -o "$tmp_dir/$asset" "$url" \
+    # 避免代理链路上的 HTTP/2 framing 错误；停滞和传输中断也应重试。
+    curl -q --http1.1 -fL --connect-timeout 10 --max-time 120 \
+        --speed-limit 1 --speed-time 30 --retry 2 --retry-all-errors \
+        -o "$tmp_dir/$asset" "$url" \
         || { echo "下载失败，原程序保持不变"; exit 1; }
     os_cfst_extract "$tmp_dir/$asset" "$tmp_dir" \
         || { echo "解压失败，原程序保持不变"; exit 1; }
