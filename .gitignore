@@ -28,6 +28,8 @@ sub.json
 cache.db
 .cdn-results.json
 .cdn-switch.json
+.subscription-pool.json
+subscription-*.tar.gz
 .sb-state.lock/
 .sb-state.guard
 .sb-lock-build-*/

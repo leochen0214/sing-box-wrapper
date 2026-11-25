@@ -1,0 +1,21 @@
+[Unit]
+Description=nongliba.cc CDN subscription adapter
+After=network.target s-ui.service
+
+[Service]
+DynamicUser=yes
+LoadCredential=config.json:/etc/cdn-subscription/config.json
+StateDirectory=cdn-subscription
+StateDirectoryMode=0700
+ExecStart=/usr/bin/python3 /opt/cdn-subscription/subscription.py --config %d/config.json
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

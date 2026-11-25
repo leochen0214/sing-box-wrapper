@@ -352,6 +352,7 @@ sb init [name]                    # 从模板 + .env 生成 config.json
 
 # 订阅配置
 sb sub <url> [name]               # 订阅转换（有 name 则生成 config-<name>.json）
+sb subscription --help           # HTTPS CDN 订阅服务：探测池、准备及部署
 
 # 启动 / 停止
 sb [mixed]                        # 系统代理模式（默认）
@@ -375,6 +376,8 @@ sb cdn [ip|list|set|test|recover|install|update|version] # CDN 完整验证及�
 sb log [level]                    # 日志级别（info/warn/error/debug）
 sb update                         # 更新 geosite/geoip 规则集
 ```
+
+HTTPS CDN 订阅服务的源码、部署模板和操作说明位于 [deployment/subscription](deployment/subscription/README.md)。
 
 ### 目录结构
 

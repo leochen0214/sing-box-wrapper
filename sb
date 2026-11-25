@@ -358,7 +358,7 @@ mode_is_proxy() {
 
 # 这些子命令不需要加载 config.json / 端口
 config_free_cmd() {
-    case "${1:-}" in init|import|export|serve|sub|env) return 0;; *) return 1;; esac
+    case "${1:-}" in init|import|export|serve|sub|subscription|env) return 0;; *) return 1;; esac
 }
 
 # sing-box 运行时打印 "-x http://127.0.0.1:PORT"；否则空
@@ -630,6 +630,9 @@ case "$CMD" in
         fi
         exit 0
         ;;
+    subscription)
+        exec python3 "$DIR/deployment/subscription/subscription_ops.py" --client-config "$BASE_CONFIG" "${@:2}"
+        ;;
     cdn)
         action="${2:-}"
         if [ -z "$action" ]; then
@@ -800,7 +803,7 @@ http.createServer((req, res) => {
     mixed|tun|claude)
         ;;
     *)
-        echo "用法: sb [-c config_file] [init|import|mixed|tun|claude|stop|status|env|log|cdn|check|update|export|serve|sub|select]"
+        echo "用法: sb [-c config_file] [init|import|mixed|tun|claude|stop|status|env|log|cdn|check|update|export|serve|sub|subscription|select]"
         echo ""
         echo "  init [profile] 从模板 + .env 生成配置（如 sb init dmit）"
         echo "  import [name]  从 VPS 提取 s-ui 凭据到 .env[.name]"
