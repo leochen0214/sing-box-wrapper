@@ -588,6 +588,7 @@ RULESET_FILES = [
     'geosite-cn',
     'geosite-geolocation-cn',
     'geosite-category-ads-all',
+    'geosite-google',
     'geoip-cn',
 ]
 
@@ -611,6 +612,55 @@ def cmd_count_rules(tmp_json: str) -> None:
 
 # ──────────────────────── build-run-config ────────────────────────
 
+def _read_domain_matchers(dir_path: str, filename: str) -> dict[str, list[str]]:
+    """普通条目保持后缀匹配；含 * 的条目转换为完整域名的 RE2 正则。"""
+    path = os.path.join(dir_path, filename)
+    if not os.path.isfile(path):
+        return {}
+    suffixes, patterns = [], []
+    with open(path) as f:
+        for line in f:
+            domain = line.strip()
+            if not domain or domain.startswith('#'):
+                continue
+            if '*' in domain:
+                escaped = re.escape(domain.rstrip('.')).replace(r'\*', '.*')
+                patterns.append('(?i)^' + escaped + r'\.?$')
+            else:
+                suffixes.append(domain)
+    return {key: values for key, values in
+            (('domain_suffix', suffixes), ('domain_regex', patterns)) if values}
+
+
+def _add_google_proxy_policy(config: dict, dir_path: str) -> None:
+    """Google 域名先于国内直连规则匹配；兼容已有及外部基础配置。"""
+    route = config.setdefault('route', {})
+    tag = 'geosite-google'
+    if not any(rs.get('tag') == tag for rs in route.get('rule_set', [])):
+        path = 'ruleset/' + tag + '.srs'
+        if not os.path.isfile(os.path.join(dir_path, path)):
+            return
+        route.setdefault('rule_set', []).append({
+            'tag': tag, 'type': 'local', 'format': 'binary', 'path': path,
+        })
+    rules = route.setdefault('rules', [])
+    proxy_rule = {'rule_set': [tag], 'outbound': 'proxy'}
+    if proxy_rule not in rules:
+        # 域名规则必须先于 resolve，且不能被 CN、私网或公司默认出口抢先。
+        index = next((i for i, r in enumerate(rules)
+                      if r.get('action') == 'resolve' or
+                      r.get('outbound') in ('direct', 'corp-proxy')), len(rules))
+        rules.insert(index, proxy_rule)
+    dns = config.get('dns', {})
+    if any(s.get('tag') == 'remote' for s in dns.get('servers', [])):
+        dns_rule = {'rule_set': [tag], 'server': 'remote'}
+        dns_rules = dns.setdefault('rules', [])
+        if dns_rule not in dns_rules:
+            index = next((i for i, r in enumerate(dns_rules)
+                          if r.get('server') and r['server'] != 'remote'), len(dns_rules))
+            dns_rules.insert(index, dns_rule)
+
+
 def cmd_build_run_config(
     base_config: str,
     run_config: str,
@@ -621,27 +671,21 @@ def cmd_build_run_config(
     config = _load_synced_config(base_config, check_dir=dir_path)
 
     # 读取域名文件注入自定义路由规则（编辑后重启即生效，无需 sb init）
-    def read_domains(filename: str) -> list[str]:
-        filepath = os.path.join(dir_path, filename)
-        if not os.path.isfile(filepath):
-            return []
-        with open(filepath) as df:
-            return [l.strip() for l in df if l.strip() and not l.strip().startswith('#')]
-
-    proxy_domains = read_domains('proxy-domains.txt')
-    direct_domains = read_domains('direct-domains.txt')
+    proxy_match = _read_domain_matchers(dir_path, 'proxy-domains.txt')
+    direct_match = _read_domain_matchers(dir_path, 'direct-domains.txt')
     if any(s.get('tag') == 'remote' for s in config.get('dns', {}).get('servers', [])):
         config['dns'].setdefault('rules', [])[0:0] = [
-            {'domain_suffix': proxy_domains, 'server': 'remote'},
+            *([dict(proxy_match, server='remote')] if proxy_match else []),
             {'domain_keyword': ['datadog', 'sentry', 'sift'], 'server': 'remote'},
         ]
     rules = config.get('route', {}).get('rules', [])
-    if proxy_domains:
+    proxy_rule = dict(proxy_match, outbound='proxy') if proxy_match else None
+    if proxy_rule:
         idx = next((i for i, r in enumerate(rules) if 'geoip-cn' in r.get('rule_set', [])), len(rules))
-        rules.insert(idx, {'outbound': 'proxy', 'domain_suffix': proxy_domains})
-    if direct_domains:
+        rules.insert(idx, proxy_rule)
+    if direct_match:
         idx = next((i for i, r in enumerate(rules) if 'geosite-cn' in r.get('rule_set', [])), len(rules) - 1)
-        rules.insert(idx + 1, {'outbound': 'direct', 'domain_suffix': direct_domains})
+        rules.insert(idx + 1, dict(direct_match, outbound='direct'))
 
     default_iface_val = default_iface or None
     resolve_strategy = config.get('dns', {}).get('strategy', 'prefer_ipv4')
@@ -655,13 +699,19 @@ def cmd_build_run_config(
         {'outbound': 'proxy', 'domain_keyword': ['datadog', 'sentry', 'sift']},
         {'outbound': 'proxy', 'ip_cidr': ['160.79.104.0/21', '2607:6bc0::/32']},
     ]
+    # 应用的 DoH/DoT 请求不会进入 sb 自身的 DNS detour；固定 IP 也需单独分流。
+    encrypted_dns_rules = [{
+        'network': 'tcp', 'port': [443, 853],
+        'ip_cidr': ['8.8.8.8/32', '8.8.4.4/32',
+                    '2001:4860:4860::8888/128', '2001:4860:4860::8844/128'],
+        'outbound': 'proxy',
+    }]
     # DNS 入口与 Claude 强制规则必须先于私网、广告和国内直连规则。
     rules.insert(0, {'inbound': ['dns-in'], 'action': 'hijack-dns'})
-    proxy_rule = next((r for r in rules if r.get('domain_suffix') == proxy_domains and r.get('outbound') == 'proxy'), None)
     if proxy_rule:
         rules.remove(proxy_rule)
     insert_at = next((i for i, r in enumerate(rules) if r.get('action', 'route') not in ('sniff', 'hijack-dns')), len(rules))
-    rules[insert_at:insert_at] = ([proxy_rule] if proxy_rule else []) + claude_rules
+    rules[insert_at:insert_at] = encrypted_dns_rules + ([proxy_rule] if proxy_rule else []) + claude_rules
 
     # 清理遗留的 _cdn_enabled 字段（若历史 config.json 还残留），不影响功能
     config.pop('_cdn_enabled', None)
@@ -683,8 +733,6 @@ def cmd_build_run_config(
             config['route'].pop('auto_detect_interface', None)
             config['route']['default_interface'] = default_iface_val
     elif cmd == 'claude':
-        with open(os.path.join(dir_path, 'proxy-domains.txt')) as df:
-            domains = [line.strip() for line in df if line.strip() and not line.startswith('#')]
         config['inbounds'] = [ib for ib in config['inbounds'] if ib['type'] != 'tun']
         # 检测公司 PAC 代理（macOS 专属，从 networksetup 拿 PAC URL → 解析 PROXY host:port）
         # Linux 上没有等价机制，跳过。如需支持可后续在 .env 加 CORP_PAC_URL 字段。
@@ -716,20 +764,21 @@ def cmd_build_run_config(
         config['route'] = {
             **route_iface,
             **({'default_domain_resolver': dns_resolver} if dns_resolver else {}),
+            # DNS 策略沿用基础配置时，也要保留它引用的 rule-set。
+            'rule_set': config.get('route', {}).get('rule_set', []),
             'rules': [
                 {'inbound': ['dns-in'], 'action': 'hijack-dns'},
                 {'port': 53, 'action': 'hijack-dns'},
                 {'action': 'sniff'},
                 {'protocol': 'dns', 'action': 'hijack-dns'},
-            ] + [
-                {'outbound': 'proxy', 'domain_suffix': domains},
-            ] + claude_rules + [
+            ] + encrypted_dns_rules + ([proxy_rule] if proxy_rule else []) + claude_rules + [
                 {'action': 'resolve', 'strategy': resolve_strategy},
                 {'outbound': 'direct', 'ip_is_private': True}
             ],
             'final': route_final
         }
 
+    _add_google_proxy_policy(config, dir_path)
     _add_dns_domain_resolvers(config)
 
     _write_config(config, run_config, check_dir=dir_path)
@@ -781,22 +830,17 @@ def cmd_export_ios(base: str, out: str, dir_path: str, sub_url: str) -> None:
                 if ob.get('type') == 'selector':
                     ob['outbounds'] = sub_tags
 
-    def read_domains(filename: str) -> list[str]:
-        filepath = os.path.join(dir_path, filename)
-        if not os.path.isfile(filepath):
-            return []
-        with open(filepath) as f:
-            return [l.strip() for l in f if l.strip() and not l.strip().startswith('#')]
-
-    proxy_domains = read_domains('proxy-domains.txt')
-    direct_domains = read_domains('direct-domains.txt')
+    proxy_match = _read_domain_matchers(dir_path, 'proxy-domains.txt')
+    direct_match = _read_domain_matchers(dir_path, 'direct-domains.txt')
     rules = config.get('route', {}).get('rules', [])
-    if proxy_domains:
+    if proxy_match:
         idx = next((i for i, r in enumerate(rules) if 'geoip-cn' in r.get('rule_set', [])), len(rules))
-        rules.insert(idx, {'outbound': 'proxy', 'domain_suffix': proxy_domains})
-    if direct_domains:
+        rules.insert(idx, dict(proxy_match, outbound='proxy'))
+    if direct_match:
         idx = next((i for i, r in enumerate(rules) if 'geosite-cn' in r.get('rule_set', [])), len(rules) - 1)
-        rules.insert(idx + 1, {'outbound': 'direct', 'domain_suffix': direct_domains})
+        rules.insert(idx + 1, dict(direct_match, outbound='direct'))
+
+    _add_google_proxy_policy(config, dir_path)
 
     # 移除 1.12+ 字段（SFI 1.11 不支持）
     config.get('route', {}).pop('default_domain_resolver', None)
