@@ -196,6 +196,7 @@ class EnvSyncTests(unittest.TestCase):
         self.assertEqual(registry['profiles'][out.name], {
             'source': 'vps', 'env': '.env.dmit',
             'ip_outbounds': {'proxy-reality': 'vless', 'shadowtls-out': 'shadowtls'},
+            'template': {'path': 'config.template.json', 'defaults': json.loads(out.read_text())},
         })
         before = out.read_bytes()
         env.write_text('VPS_IP=invalid\n')
@@ -595,7 +596,7 @@ class EnvSyncTests(unittest.TestCase):
             process.stdout.close()
 
     def shell_fixture(self):
-        for name in ('sb', 'lib.py', 'cdn.py'):
+        for name in ('sb', 'lib.py', 'cdn.py', 'template_sync.py'):
             shutil.copy2(REPO / name, self.root / name)
         commands = self.root / 'bin'
         commands.mkdir()
@@ -637,6 +638,25 @@ class EnvSyncTests(unittest.TestCase):
                 self.assertFalse((self.root / 'guard').exists(), result.stdout + result.stderr)
                 self.assertEqual(run.read_text(), 'existing runtime')
                 self.assertEqual((self.root / '.sing-box.pid').read_text(), '999999')
+
+    def test_sync_template_cli_adopts_then_merges_without_restarting(self):
+        _, env = self.shell_fixture()
+        (self.root / '.env').write_text(f'VPS_IP={NEW_IP}\nSS_CLIENT_PASSWORD=test-only\n')
+        template = self.root / 'config.template.json'
+        source = json.dumps(self.original).replace(OLD_IP, '${VPS_IP}')
+        template.write_text(source)
+        command = ['bash', str(self.root / 'sb'), 'sync-template', str(template)]
+        result = subprocess.run(command, cwd=self.root, env=env, capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(json.loads(self.base.read_text()), self.original)
+        updated = json.loads(source)
+        updated['log']['level'] = 'info'
+        template.write_text(json.dumps(updated))
+        result = subprocess.run(command, cwd=self.root, env=env, capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(json.loads(self.base.read_text())['log']['level'], 'info')
+        self.assertFalse((self.root / 'guard').exists(), result.stdout + result.stderr)
+        self.assertFalse((self.root / '.config-run.json').exists())
 
     def test_import_preserves_profile_ip_inheritance(self):
         commands, env = self.shell_fixture()

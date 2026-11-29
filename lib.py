@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import copy
 import ipaddress
 import json
 import os
@@ -18,6 +19,8 @@ import tempfile
 import time
 import urllib.parse
 import urllib.request
+
+from template_sync import merge_defaults
 
 
 # ──────────────────────────── 平台抽象 ────────────────────────────
@@ -348,9 +351,31 @@ def _load_synced_config(base_config: str, check_dir: str | None = None) -> dict:
     config_dir = os.path.dirname(os.path.abspath(base_config))
     env_file = os.path.join(config_dir, profile['env'])
     address = _vps_address(_read_env(env_file), env_file)
-    if _apply_vps_ip(config, managed, address):
+    original = copy.deepcopy(config)
+    # Update old host exclusions before a template merge changes their node's server.
+    ip_changed = _apply_vps_ip(config, managed, address)
+    next_profile = copy.deepcopy(profile)
+    metadata = profile.get('template')
+    if metadata is not None:
+        if not isinstance(metadata, dict) or not isinstance(metadata.get('path'), str) or not isinstance(metadata.get('defaults'), dict):
+            raise ValueError('模板基线登记无效，请运行 sb sync-template 重新登记')
+        template_path = os.path.join(config_dir, metadata['path'])
+        updated, bindings = _render_template_config(env_file, template_path)
+        if bindings != profile['ip_outbounds']:
+            raise ValueError('模板改变了 VPS_IP 出站绑定，请检查后运行 sb init 重新生成')
+        config, conflicts = merge_defaults(metadata['defaults'], config, updated)
+        next_profile['template']['defaults'] = updated
+        if conflicts:
+            print('模板更新保留本地修改：' + ', '.join(conflicts), file=sys.stderr)
+        managed = _bound_outbounds(config, next_profile)
+    ip_changed = _apply_vps_ip(config, managed, address) or ip_changed
+    if metadata is not None and (config != original or next_profile != profile):
+        _commit_template_sync(config, base_config, original, next_profile,
+                              check_dir or os.path.dirname(os.path.abspath(__file__)))
+    elif ip_changed:
         # sb 的运行目录是脚本目录，与 -c 配置文件所在目录无关。
         _write_config(config, base_config, check_dir=check_dir or os.path.dirname(os.path.abspath(__file__)))
+    if ip_changed:
         print(f'已同步 {os.path.basename(base_config)} 的 VPS_IP → {address}', file=sys.stderr)
     return config
 
@@ -359,7 +384,7 @@ def cmd_sync_config(base_config: str) -> None:
     _load_synced_config(base_config)
 
 
-def cmd_init_config(env_file: str, tpl_file: str, out_file: str) -> None:
+def _render_template_config(env_file: str, tpl_file: str) -> tuple[dict, dict]:
     env = _read_env(env_file)
     address = _vps_address(env, env_file)
     env['VPS_IP'] = str(address)
@@ -409,10 +434,69 @@ def cmd_init_config(env_file: str, tpl_file: str, out_file: str) -> None:
 
     _add_dns_domain_resolvers(config)
 
+    return config, bindings
+
+
+def _commit_template_sync(config: dict, base_config: str, original: dict, profile: dict, check_dir: str) -> None:
+    """Validate before writes. Config-first commit allows a conservative retry after interruption."""
+    with tempfile.TemporaryDirectory(prefix='sb-template-check-') as folder:
+        _write_config(config, os.path.join(folder, 'config.json'), check_dir=check_dir)
+    with open(base_config) as handle:
+        if json.load(handle) != original:
+            raise ValueError('同步期间基础配置发生变化，请重试；未覆盖其他修改')
+    directory = os.path.dirname(os.path.abspath(base_config))
+    backup = tempfile.mkdtemp(prefix='template-sync-', dir=_backup_directory(directory))
+    for path in (base_config, _read_profiles(base_config)[0]):
+        if os.path.exists(path):
+            with open(path, 'rb') as source, open(os.path.join(backup, os.path.basename(path)), 'xb') as target:
+                os.chmod(target.name, 0o600)
+                target.write(source.read())
+    if config != original:
+        _write_config(config, base_config)
+    # If interrupted here, the old baseline conservatively preserves local values on retry.
+    _register_profile(base_config, profile)
+    print(f'模板同步已校验，备份：{backup}', file=sys.stderr)
+
+
+def _backup_directory(directory: str) -> str:
+    path = os.path.join(directory, 'backups')
+    os.makedirs(path, mode=0o700, exist_ok=True)
+    return path
+
+
+def cmd_sync_template(base_config: str, tpl_file: str) -> None:
+    _, registry = _read_profiles(base_config)
+    profile = registry['profiles'].get(os.path.basename(base_config))
+    if not isinstance(profile, dict) or profile.get('source') != 'vps':
+        raise ValueError('仅支持已登记的自建配置；机场订阅和外部配置不会自动跟随模板')
+    if profile.get('template') is not None:
+        _load_synced_config(base_config)
+        print('模板已同步；下次启动时将自动生成新的运行时配置')
+        return
+    directory = os.path.dirname(os.path.abspath(base_config))
+    with open(base_config) as handle:
+        current = json.load(handle)
+    _bound_outbounds(current, profile)
+    defaults, bindings = _render_template_config(os.path.join(directory, profile['env']), tpl_file)
+    if bindings != profile['ip_outbounds']:
+        raise ValueError('模板与现有 VPS_IP 出站绑定不同，请指定原模板或检查后运行 sb init')
+    profile = copy.deepcopy(profile)
+    profile['template'] = {'path': os.path.relpath(os.path.abspath(tpl_file), directory), 'defaults': defaults}
+    _commit_template_sync(current, base_config, current, profile, os.path.dirname(os.path.abspath(__file__)))
+    print('已登记模板基线并保留现有配置差异；以后模板变化会在启动时自动合并')
+
+
+def cmd_init_config(env_file: str, tpl_file: str, out_file: str) -> None:
+    config, bindings = _render_template_config(env_file, tpl_file)
+
     profile = {
         'source': 'vps',
         'env': os.path.relpath(os.path.abspath(env_file), os.path.dirname(os.path.abspath(out_file))),
         'ip_outbounds': bindings,
+        'template': {
+            'path': os.path.relpath(os.path.abspath(tpl_file), os.path.dirname(os.path.abspath(out_file))),
+            'defaults': copy.deepcopy(config),
+        },
     }
     _bound_outbounds(config, profile)
     _write_generated_config(config, out_file, profile, os.path.dirname(os.path.abspath(tpl_file)))
@@ -1259,6 +1343,9 @@ def main() -> None:
     s.add_argument('key')
     s = sub.add_parser('sync-config')
     s.add_argument('base_config')
+    s = sub.add_parser('sync-template')
+    s.add_argument('base_config')
+    s.add_argument('tpl_file')
 
     sub.add_parser('remote-import-script')
 

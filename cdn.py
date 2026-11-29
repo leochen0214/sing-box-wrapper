@@ -388,16 +388,26 @@ def reserve_ports():
         raise
 
 
-def probe_parts(config, proxy_port, dns_port):
+def probe_dns_servers(config):
     servers = copy.deepcopy(config.get('dns', {}).get('servers', []))
     final = config.get('dns', {}).get('final', 'remote')
     upstream = next((s for s in servers if s.get('tag') == final), None)
-    if not upstream or upstream.get('type') not in ('tls', 'https', 'quic', 'h3'):
-        raise Incomplete('检测需要配置明确的加密 DNS 上游')
+    if not upstream:
+        raise Incomplete(f'CDN 检测未启动：dns.final={final!r} 没有对应上游；'
+                         '请配置明确的加密 DNS 上游（tls/https/quic/h3）')
+    if upstream.get('type') not in ('tls', 'https', 'quic', 'h3'):
+        raise Incomplete(f'CDN 检测未启动：dns.final={final!r} 的 type={upstream.get("type")!r} '
+                         '不是受支持的加密 DNS；请将该上游配置为 tls/https/quic/h3。'
+                         '旧 config.json 不会随 git pull 自动更新；详见 README 的 CDN 完整验证说明')
+    if any(server.get('type') in ('local', 'hosts', 'fakeip', 'dhcp') for server in servers):
+        raise Incomplete('探测 DNS 配置含本地解析器，无法保证仅使用候选出口')
+    return servers, final
+
+
+def probe_parts(config, proxy_port, dns_port):
+    servers, final = probe_dns_servers(config)
     mapping = {s['tag']: 'cdn-check-' + s['tag'] for s in servers}
     for server in servers:
-        if server.get('type') in ('local', 'hosts', 'fakeip', 'dhcp'):
-            raise Incomplete('探测 DNS 配置含本地解析器，无法保证仅使用候选出口')
         server['tag'] = mapping[server['tag']]
         server['detour'] = 'proxy-cdn'
         resolver = server.get('domain_resolver')
@@ -1069,6 +1079,9 @@ def main(argv=None):
         switch.recover()
         return 0
     node = cdn_node(config)
+    # A configuration error is shared by every candidate. Report it once before
+    # scanning, and leave the previous results/cache untouched.
+    probe_dns_servers(config)
     expected = snapshot(root, path)
     tester = Tester(root, config, args.binary, iface, settings)
     def cancel(signum, frame):

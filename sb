@@ -358,7 +358,7 @@ mode_is_proxy() {
 
 # 这些子命令不需要加载 config.json / 端口
 config_free_cmd() {
-    case "${1:-}" in init|import|export|serve|sub|subscription|env) return 0;; *) return 1;; esac
+    case "${1:-}" in init|import|export|serve|sub|subscription|sync-template|env) return 0;; *) return 1;; esac
 }
 
 # sing-box 运行时打印 "-x http://127.0.0.1:PORT"；否则空
@@ -442,7 +442,7 @@ CMD="${1:-mixed}"
 # 与 CDN 提交共享短期状态锁。exec 重启沿用相同 PID，允许锁重入。
 release_state_lock() { python3 "$DIR/cdn.py" internal unlock "$DIR" "$$"; }
 case "$CMD" in
-    mixed|tun|claude|stop|select|log|init|import|sub|update)
+    mixed|tun|claude|stop|select|log|init|import|sub|update|sync-template)
         python3 "$DIR/cdn.py" internal lock "$DIR" "$$"
         trap release_state_lock EXIT
         if [ -f "$DIR/.cdn-switch.json" ] && [ "$CMD" != "stop" ]; then
@@ -482,6 +482,10 @@ _sb_init() {
 }
 
 case "$CMD" in
+    sync-template)
+        lib sync-template "$BASE_CONFIG" "${2:-$DIR/config.template.json}"
+        exit 0
+        ;;
     init)
         _sb_init "${2:-}"
         exit 0
@@ -803,7 +807,7 @@ http.createServer((req, res) => {
     mixed|tun|claude)
         ;;
     *)
-        echo "用法: sb [-c config_file] [init|import|mixed|tun|claude|stop|status|env|log|cdn|check|update|export|serve|sub|subscription|select]"
+        echo "用法: sb [-c config_file] [init|import|mixed|tun|claude|stop|status|env|log|cdn|check|update|export|serve|sub|subscription|sync-template|select]"
         echo ""
         echo "  init [profile] 从模板 + .env 生成配置（如 sb init dmit）"
         echo "  import [name]  从 VPS 提取 s-ui 凭据到 .env[.name]"

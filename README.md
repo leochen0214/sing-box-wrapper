@@ -60,6 +60,25 @@ sb init                      # 默认用法：从 .env → config.json
 
 `config.template.json` 是模板（入库），`.env` 是凭据（.gitignore），两者合并生成 `config.json`。
 
+### A.2.1 自动跟进模板并保留手动修改
+
+新执行的 `sb init` 会登记模板路径及生成时的默认值。已有的自建配置先执行一次：
+
+```bash
+sb sync-template                         # 登记默认配置的模板基线
+sb -c config-dmit.json sync-template     # 指定配置
+# 自定义模板可在首次登记时显式提供路径
+sb -c config-custom.json sync-template /path/to/custom.template.json
+```
+
+旧配置没有历史模板基线，首次登记会保留全部现有差异，不推断哪些字段曾被手改。以后每次启动 `sb` / `sb claude` / `sb tun`，会对比“上次模板默认值、当前基础配置、新版模板 + .env”进行三方合并：未修改的默认字段随模板更新；手动修改或删除的字段保留；新字段自动加入。DNS 上游、出站、入站和规则集按唯一 `tag` 合并。无 tag 的列表及有序分流规则列表若被手改，会整体保留并报告冲突，避免改变规则顺序。
+
+CDN 优选 IP 和 selector/urltest 的选择状态独立保留；VPS IP 继续按已登记的 `.env` 绑定同步。模板若改变 VPS 出站绑定，会停止自动合并并提示人工检查。机场订阅、未登记外部配置不会自动套用模板。
+
+变更先通过 `sing-box check`，再备份基础配置和来源登记到 `backups/template-sync-*` 后保存；验证失败保持原配置。模板基线保存在私有 `.sb-profiles.json`，可能包含凭据，请连同备份保持私有。运行时 `.config-run.json` 每次启动重新生成，应修改模板或基础配置来保留设置。
+
+此机制在启动/显式同步时生效，不监听文件变化、不自动重启正在运行的代理。`git pull` 后运行当前使用的启动命令即可应用；也可以先用 `sb sync-template` 只更新磁盘基础配置。
+
 ### A.3 启动代理
 
 ```bash
@@ -147,6 +166,21 @@ sb cdn recover               # 恢复中断或未完成的切换事务
 ```
 
 默认检测 3 轮，至少 2 轮成功且最后一轮成功才允许切换。每轮要求配置中的加密 DNS 查询成功，并且 Google `generate_204`（HTTP 204）或 Cloudflare `cdn-cgi/trace`（HTTP 200 且含 `ip=` 行）至少一个达到预期。禁止用重定向、挑战页面或关闭证书验证来通过检测。WebSocket 101 只是中间结果，不能代替 VLESS 认证和真实转发。
+
+扫描前会先校验 DNS 配置。`dns.final` 必须指向 `tls`、`https`、`quic` 或 `h3` 上游；配置不满足时直接报错并保留历史结果，不会把它当作所有 IP 均不可用。仅 `git pull` 不会更新本机被忽略的 `config.json`；首次登记模板基线也会保守保留已有差异。旧配置中的 `type: tcp` / `server: 8.8.8.8` 是明文 DNS，需要备份后将该远程上游改为以下 DoT 配置（保留其他 DNS 上游和分流规则），并用 `sing-box check -c config.json` 校验：
+
+```json
+{
+  "tag": "remote",
+  "type": "tls",
+  "server": "8.8.8.8",
+  "server_port": 853,
+  "detour": "proxy",
+  "tls": { "enabled": true, "server_name": "dns.google" }
+}
+```
+
+`sb cdn ip/test` 读取磁盘配置并使用独立实例验证；运行中的正式代理会在下次重启/重载时加载 DNS 修改。
 
 检测使用独立本机高端口的临时实例，不改变系统代理/DNS，不创建 TUN。mixed 下保留 cfst 做 TCP 粗筛；TUN 下因 cfst 2.3.4 不支持绑定出口，改用绑定物理接口的 TCP 粗筛，避免经旧节点绕行。最终只按完整验证结果准入，超过 300ms 的当前节点也会单独验证。
 
@@ -386,6 +420,7 @@ fi
 # VPS 配置
 sb import <name> [--ssh alias]    # 从 VPS 提取凭据到 .env.<name>
 sb init [name]                    # 从模板 + .env 生成 config.json
+sb sync-template [template.json]  # 登记/同步模板；保留手改，后续启动自动同步
 
 # 订阅配置
 sb sub <url> [name]               # 订阅转换（有 name 则生成 config-<name>.json）

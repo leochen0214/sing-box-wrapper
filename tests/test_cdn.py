@@ -57,6 +57,34 @@ class Fixture(unittest.TestCase):
 
 
 class Decisions(Fixture):
+    def test_plaintext_dns_rejected_before_scan_without_overwriting_results(self):
+        source = config()
+        source['dns']['servers'][0]['type'] = 'tcp'
+        cdn.write_json(self.base, source)
+        cached = self.root / 'cdn-ips.txt'
+        cached.write_text('192.0.2.99 100\n')
+        history = self.root / '.cdn-results.json'
+        history.write_text('{"previous": true}\n')
+        with patch('cdn.physical_interface', return_value='en0'), \
+             patch('cdn.discover') as discover, patch('cdn.Tester') as tester:
+            with self.assertRaisesRegex(cdn.Incomplete, "dns.final='remote'.*type='tcp'"):
+                cdn.main(['--root', str(self.root), '--binary', 'sing-box', 'ip'])
+        discover.assert_not_called()
+        tester.assert_not_called()
+        self.assertEqual(cached.read_text(), '192.0.2.99 100\n')
+        self.assertEqual(history.read_text(), '{"previous": true}\n')
+        self.assertEqual(cdn.read_json(self.base), source)
+
+    def test_missing_or_local_dns_rejected_during_preflight(self):
+        source = config()
+        source['dns']['final'] = 'missing'
+        with self.assertRaisesRegex(cdn.Incomplete, '没有对应上游'):
+            cdn.probe_dns_servers(source)
+        source = config()
+        source['dns']['servers'].append({'type': 'local', 'tag': 'system'})
+        with self.assertRaisesRegex(cdn.Incomplete, '本地解析器'):
+            cdn.probe_dns_servers(source)
+
     def test_scan_keeps_healthy_current_even_above_300ms(self):
         with patch('cdn.physical_interface', return_value='en0'), patch('cdn.find_main', return_value=None), \
              patch('cdn.discover', return_value=['192.0.2.1', '192.0.2.2']), patch('cdn.Tester') as tester, \
