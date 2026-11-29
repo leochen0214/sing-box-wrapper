@@ -24,6 +24,12 @@
         "rule_set": [
           "geosite-category-ads-all"
         ]
+      },
+      {
+        "rule_set": [
+          "geosite-google"
+        ],
+        "server": "remote"
       }
     ],
     "final": "remote"
@@ -171,6 +177,12 @@
         ]
       },
       {
+        "rule_set": [
+          "geosite-google"
+        ],
+        "outbound": "proxy"
+      },
+      {
         "outbound": "direct",
         "ip_is_private": true
       },
@@ -194,6 +206,12 @@
       }
     ],
     "rule_set": [
+      {
+        "tag": "geosite-google",
+        "type": "local",
+        "format": "binary",
+        "path": "ruleset/geosite-google.srs"
+      },
       {
         "tag": "geosite-private",
         "type": "local",

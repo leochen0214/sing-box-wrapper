@@ -502,7 +502,7 @@ switch ($Command) {
         if (-not (Test-Path $rulesetDir)) { New-Item -Path $rulesetDir -ItemType Directory | Out-Null }
         $geositeBase = "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set"
         $geoipBase = "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set"
-        $allFiles = @("geosite-private", "geosite-cn", "geosite-geolocation-cn", "geosite-category-ads-all", "geoip-cn")
+        $allFiles = @("geosite-private", "geosite-cn", "geosite-geolocation-cn", "geosite-category-ads-all", "geosite-google", "geoip-cn")
         $tmpDir = Join-Path $env:TEMP "sb-update-$(Get-Random)"
         New-Item -Path $tmpDir -ItemType Directory | Out-Null
         $failed = 0

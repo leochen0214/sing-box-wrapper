@@ -316,6 +316,10 @@ sb serve                                 # 起临时 HTTP 服务供 iPhone 拉�
 - `proxy-domains.txt` — 强制走代理的域名（插入到 geoip-cn 规则之前）
 - `direct-domains.txt` — 强制直连的域名（插入到 geosite-cn 规则之后）
 
+Google 服务使用内置的 `geosite-google` 规则集，在 mixed、tun、claude 中均优先于国内直连规则走 `proxy`，对应 DNS 优先选用经代理的 `remote`。规则集来自 [SagerNet sing-geosite](https://github.com/SagerNet/sing-geosite/tree/rule-set)，通过 `sb update` 更新，iOS 导出也包含此策略。常用 Google 域名及两个 Antigravity 更新服务仍保留在 `proxy-domains.txt` 中；新服务未被规则集覆盖时，可继续在该文件补充。实现、验证和日志解释见 [Google 服务代理分流](docs/google-proxy-routing.md)。
+
+普通条目保持后缀匹配，例如 `example.com` 包含它的所有子域名。含 `*` 的条目按完整域名通配匹配，`*` 可以匹配任意字符（包含多级子域），例如 `antigravity-cli-auto-updater-*.run.app` 可覆盖服务编号和区域变化，且不会匹配其他前缀的 Cloud Run 服务。`*.example.com` 只匹配子域名，不包含根域名 `example.com`。运行配置的路由、DNS 强制代理规则和 iOS 路由导出均支持这些条目。
+
 ```bash
 echo "googlevideo.com" >> proxy-domains.txt   # 国外域名被直连导致不通
 echo "gsuus.com" >> direct-domains.txt        # 国内域名被代理导致不通
@@ -337,7 +341,40 @@ curl https://ifconfig.me
 
 mixed/claude 模式也能保护普通系统 DNS 查询，但应用连接仍需使用系统代理或显式 HTTP/SOCKS 代理。浏览器应使用系统解析；独立的 DoH、VPN 解析器和不遵守系统代理的应用需要单独配置。Linux 的系统 DNS 需要手动指向 `127.0.0.1`。
 
+应用通过 sb 访问 Google 加密 DNS 时，`dns.google` 以及 Google Public DNS 固定 IPv4/IPv6 地址上的 TCP 443/853 会强制走代理，避免 claude 的默认直连使 DoH/DoT 超时。规则只覆盖这些端点；应用完全绕过 sb 的请求仍需单独配置。
+
 DNS 泄漏检查：浏览器访问 <https://browserleaks.com/dns>，确认没有本地运营商解析器。Google 的实际递归服务器地址可能不同于入口 `8.8.8.8`；同时抓取物理网卡上的 DNS 流量，确认测试域名没有通过明文 TCP/UDP 53 端口发出。
+
+### Antigravity 代理配置（macOS）
+
+先运行 `sb mixed` 或 `sb claude`，两款应用均使用 HTTP 代理 `http://127.0.0.1:10887`。
+
+**Antigravity IDE**
+
+在 `~/Library/Application Support/Antigravity IDE/User/settings.json` 中合并以下设置，保留已有配置：
+
+```json
+{
+  "http.proxy": "http://127.0.0.1:10887",
+  "http.proxySupport": "override"
+}
+```
+
+按 `Cmd+Shift+P`，执行 `Developer: Reload Window`。
+
+**Antigravity 独立 App**
+
+使用仓库中的 [antigravity-proxy.zsh](antigravity-proxy.zsh)，在 `~/.zshrc` 顶部添加以下内容（已配置则无需重复添加）：
+
+```zsh
+if [[ "${ANTIGRAVITY_RESOLVING_ENVIRONMENT:-}" == 1 && -r "$HOME/.config/sing-box/antigravity-proxy.zsh" ]]; then
+    source "$HOME/.config/sing-box/antigravity-proxy.zsh"
+fi
+```
+
+完整退出 Antigravity，再从 Dock 或应用程序目录重新打开。
+
+切换 mixed/claude 无需修改上述设置。若修改 sb 代理端口，同步修改 IDE 的 `http.proxy` 和 `antigravity-proxy.zsh` 中的端口；仓库安装在其他目录时，调整 `.zshrc` 中的脚本路径。
 
 ---
 
@@ -356,7 +393,7 @@ sb sub <url> [name]               # 订阅转换（有 name 则生成 config-<na
 # 启动 / 停止
 sb [mixed]                        # 系统代理模式（默认）
 sb tun                            # TUN 全局模式（内部自动 sudo，勿加前缀）
-sb claude                         # 仅 proxy-domains.txt 中的域名走代理
+sb claude                         # Google、proxy-domains.txt 及内置 Claude 规则走代理
 sb stop                           # 停止
 sb status                         # 查看状态
 sb -c file.json mixed             # 指定配置文件
@@ -406,6 +443,7 @@ sb update                         # 更新 geosite/geoip 规则集
     ├── geosite-private.srs
     ├── geosite-cn.srs
     ├── geosite-geolocation-cn.srs
+    ├── geosite-google.srs
     ├── geoip-cn.srs
     └── geosite-category-ads-all.srs
 ```
@@ -416,23 +454,15 @@ sb update                         # 更新 geosite/geoip 规则集
 
 | DNS 服务器 | 用途 |
 |---|---|
-| `tcp://8.8.8.8`（remote） | 默认，走代理出站 |
-| `223.5.5.5`（local） | CN 域名，走直连 |
+| `tls://8.8.8.8:853`（remote，TLS 名称 `dns.google`） | 默认，走代理出站 |
 
-- 广告域名（geosite-category-ads-all）返回空应答
-- CN 域名（geosite-cn / geosite-geolocation-cn）用国内 DNS
-- 其余用 Google DNS 经代理解析，避免 DNS 污染
+- 显式代理域名、内置关键词和 Google 规则集优先使用 remote
+- 保留广告域名（geosite-category-ads-all）的 DNS 拒绝策略
+- 模板中的其余域名也使用 remote；已有配置若含国内 DNS 策略，Google 规则优先于它
 
-**路由规则**（从上到下匹配）：
+**路由规则：**
 
-1. DNS 协议 → dns_out
-2. UDP 443 → block（阻止 QUIC，强制 TCP 走代理）
-3. geosite-category-ads-all → block
-4. 私有 IP / geosite-private → direct
-5. `proxy-domains.txt` 中的域名 → proxy
-6. geoip-cn / geosite-cn → direct
-7. `direct-domains.txt` 中的域名 → direct
-8. 其余 → proxy
+DNS 入口先劫持到内部解析器，显式代理域名和内置 Claude 关键词优先匹配。mixed/tun 保留 UDP 443 和广告拒绝规则，`geosite-google → proxy` 在国内及私网直连规则之前，Google Public DNS 的 TCP 443/853 另有固定 IP 代理规则。mixed 会先匹配域名，再 resolve，再匹配 IP。mixed/tun 默认出口为 proxy；claude 保留这些 Google 和显式代理规则，其他流量默认直连（检测到公司 PAC 时使用公司代理）。
 
 ### Tun 模式 route_exclude_address
 
