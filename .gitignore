@@ -48,6 +48,7 @@ wgcf-*.conf
 
 # 公司绕过域名（本地特定）
 corp-bypass-domains.txt
+corp-network.json
 
 # 脚本备份
 *.bak

@@ -1,0 +1,4 @@
+{
+  "domain_suffix": ["internal.example.com"],
+  "dns_server": "dhcp"
+}

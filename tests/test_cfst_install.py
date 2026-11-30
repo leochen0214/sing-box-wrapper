@@ -1,4 +1,4 @@
-"""Offline installer tests: python3 -m unittest -v test_cfst_install."""
+"""Offline installer tests: python3 -m unittest discover -s tests -p 'test_cfst_install.py' -v."""
 import io
 import os
 from pathlib import Path
@@ -11,7 +11,7 @@ import unittest
 import zipfile
 
 
-REPO = Path(__file__).resolve().parent
+REPO = Path(__file__).resolve().parents[1]
 
 
 def binary(version):

@@ -29,6 +29,11 @@ cdn.usefathom.com
 # OpenAI：ChatGPT 与 API 服务
 chatgpt.com
 openai.com
+# 静态资源、文件、统计与前端资源（OpenAI 官方网络清单）
+oaistatic.com
+oaiusercontent.com
+oaistatsig.com
+cdn.openaimerge.com
 
 # Google 服务由 geosite-google 代理；以下常用域名保留为显式覆盖
 # Google / Gmail / Antigravity：登录、邮箱、API、字体、图片和 IDE

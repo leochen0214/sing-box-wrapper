@@ -371,7 +371,88 @@ curl -x socks5h://127.0.0.1:10887 https://myip.ipip.net  # 应返回国内 IP（
 curl https://ifconfig.me
 ```
 
-三个桌面模式均监听 `127.0.0.1:53`，将系统 DNS 交给 sing-box，经代理访问 Google DoT (`8.8.8.8:853`)，没有国内 DNS 回退。DNS 默认使用 `ipv4_only`，避免当前节点不可用的 IPv6 出口影响应用；TUN 仍接管 IPv6 流量。macOS 启动时自动保存物理网络服务的 DNS 设置并改为 `127.0.0.1`，停止时恢复；恢复文件为 `.system-dns-before-sb.json`。若进程被强制终止，可运行 `sb stop` 恢复 DNS。
+三个桌面模式均监听 `127.0.0.1:53`，将系统 DNS 交给 sing-box；模板默认经代理访问 Google DoT (`8.8.8.8:853`)，没有国内 DNS 回退，显式配置的企业内网域名使用下述独立解析规则。DNS 默认使用 `ipv4_only`，避免当前节点不可用的 IPv6 出口影响应用；TUN 仍接管 IPv6 流量。macOS 启动时自动保存物理网络服务的 DNS 设置并改为 `127.0.0.1`，停止时恢复；恢复文件为 `.system-dns-before-sb.json`。若进程被强制终止，可运行 `sb stop` 恢复 DNS。
+
+### 公司内网 DNS：原因、配置与排查
+
+公司内网服务出现 `lookup ... SERVFAIL` / `NXDOMAIN` 时，应同时检查域名解析和流量出站。例如 `console.internal.example.com`、`assistant.example.com`、`api.workspace.example.com` 在办公网内可能需要公司 DNS 返回内部地址；公共 DNS 可能返回不存在或解析失败。以下域名和路径均为示例，使用时替换为实际服务地址。即使日志显示 `outbound/direct`，也不能说明使用了公司 DNS。
+
+`direct-domains.txt` 只控制连接是否直连，不会为域名指定企业 DNS。仅加入 `internal.example.com` 不能解决上面的解析故障。处理方式是为明确的公司域名同时指定企业 DNS 和企业网络出站，公共域名继续遵循原有 DNS 与代理策略。
+
+在仓库目录创建本机配置：
+
+```bash
+cp -n corp-network.example.json corp-network.json
+chmod 600 corp-network.json
+```
+
+编辑 `corp-network.json` 的域名列表。通用示例：
+
+```json
+{
+  "domain_suffix": ["internal.example.com"],
+  "dns_server": "dhcp"
+}
+```
+
+若公司同时使用多个域名，可参考以下示例；`domain_suffix` 包含根域名及其所有子域名：
+
+```json
+{
+  "domain_suffix": ["corp.example.net", "internal.example.com", "example.com"],
+  "dns_server": "dhcp"
+}
+```
+
+这里包含整个 `example.com`，是为了覆盖使用公网后缀的企业服务，例如 `assistant.example.com` 和 `*.workspace.example.com`；它也会让其他 `example.com` 域名交给公司 DNS。若只需要少量内部服务，可将范围缩小为实际所需的子域名。公共静态资源和对象存储域名不应仅因属于同一公司就全部交给企业 DNS；需要直连时可保留在 `direct-domains.txt`，只有确认需要内部解析的子域名才加入这里。
+
+`corp-network.json` 已被 git 忽略；入库维护的是通用示例和 `corp_network.py`。修改配置后重启正在使用的模式，例如：
+
+```bash
+sb stop && sb claude
+# 使用 mixed 或 tun 时，分别改为 sb mixed 或 sb tun
+```
+
+运行时由 `lib.py` 调用 `corp_network.py` 生成以下规则，不需要手工修改 `.config-run.json`：
+
+| 环节 | 处理方式 |
+|---|---|
+| 发现企业 DNS | macOS 下 `dhcp` 从当前物理接口的 DHCP 数据读取第一个有效 DNS 地址，跳过回环地址，避免将 sb 接管后的 `127.0.0.1` 当成上游形成回环 |
+| 企业域名解析 | 新增 `sb-corp-dns`，通过物理接口直接访问公司 UDP DNS；域名规则放在其他 DNS 规则之前 |
+| 企业服务连接 | 在通用 `resolve` 动作之前匹配域名；若运行配置已发现 `corp-proxy`，沿用公司 PAC 代理，否则使用 `sb-corp-direct`，并将它的域名解析器固定为 `sb-corp-dns` |
+| 公共服务 | 不修改 `dns.final` 和既有公共 DNS 上游；Google、OpenAI、Claude 等已配置的代理域名继续使用经代理的 `remote` 加密 DNS |
+
+`claude` 模式也保留 `direct-domains.txt` 的规则。公司 DNS 使用物理接口上的明文 UDP 53 是此内网方案的预期行为；范围限于 `corp-network.json` 中配置的域名。公共服务的 DNS 泄漏检查应单独观察对应的测试域名。
+
+`dhcp` 在生成运行配置时读取地址，不会持续监听网络切换，也不会在多个公司 DNS 之间自动探活切换。没有 DHCP DNS、使用其他系统或需要 VPN 专用 DNS 时，将 `dns_server` 改为实际可达的公司 DNS IP；不要填写 `127.0.0.1` 或 `::1`。企业 VPN、XAgent 或网络准入仍须可用。离开办公网后，固定的企业解析规则可能不可用；暂不需要该功能时可将 `corp-network.json` 移出仓库目录，再重启当前模式。
+
+按下面的顺序验证。命令中的 `en0` 应替换为 sb 启动时显示的物理接口：
+
+```bash
+# 1. 查看 DHCP 下发的 DNS（不要使用已被接管的 127.0.0.1 作为企业上游）
+ipconfig getpacket en0 | rg domain_name_server
+
+# 2. 经正式运行的 sb DNS 查询，预期 status: NOERROR，并返回公司网络可用的地址
+dig @127.0.0.1 console.internal.example.com A +time=3 +tries=1
+dig @127.0.0.1 assistant.example.com A +time=3 +tries=1
+dig @127.0.0.1 api.workspace.example.com A +time=3 +tries=1
+
+# 3. 经正式代理访问服务，不跟随登录跳转，不关闭证书校验
+curl --noproxy '' -x http://127.0.0.1:10887 --max-time 15 -o /dev/null -sS \
+  -w 'HTTP %{http_code}\n' https://console.internal.example.com/projects/
+curl --noproxy '' -x http://127.0.0.1:10887 --max-time 15 -o /dev/null -sS \
+  -w 'HTTP %{http_code}\n' https://console.internal.example.com/repos/
+```
+
+若本机查询仍返回 `SERVFAIL` / `NXDOMAIN`，将 `dig` 的 `@127.0.0.1` 换为实际公司 DNS IP 对照：公司 DNS 也失败时，检查办公网络、VPN 或上游解析；仅本机失败时，确认配置文件、域名范围和重启是否生效。解析成功但连接超时时，继续检查公司路由、PAC 和网络准入；添加直连域名不能代替这些条件。
+
+本次修复后，实际办公环境中的公司域名经本机 DNS 查询已返回 `NOERROR`，两个内网页面经正式代理访问返回 HTTP 302，说明可连接并收到跳转响应，登录后的页面功能仍需在浏览器确认。以上示例地址不属于实际测试对象。自动化覆盖包括三个模式的规则生成、DHCP DNS 发现及独立 sing-box 实例的实际 DNS/HTTP 请求，可运行 `python3 -m unittest discover -s tests -p 'test_corp_network.py' -v`。
+
+本次还完成了物理网卡 `en0` 和回环接口 `lo0` 的实际抓包：为 Google、Google Chat、ChatGPT、OpenAI API/资源及 Claude/Anthropic 共 10 个域名生成随机子域名，分别通过正式运行的 `127.0.0.1:53` 发起 UDP A、UDP AAAA 和 TCP A 查询，共 30 项，以避免 DNS 缓存掩盖上游查询。所有测试查询均在回环接口上捕获，在物理网卡上未观察到对应的明文 TCP/UDP 53 查询；经本机解析器和直接向公司 DNS 发起的两项企业域名对照均在物理网卡上捕获。查询均收到 `NOERROR` 或预期的 `NXDOMAIN` 响应，两处抓包均正常结束，内核丢包数为 0。原始 pcap 和 JSON 报告保存在本机被 git 忽略的 `backups/dns-capture-*` 私有目录中。
+
+上述抓包结论仅覆盖本次通过 sb 本机 DNS 入口发起的测试查询，不代表所有应用、其他接口、独立 DoH/VPN 解析器或 VPS 侧 DNS 均已验证，也没有验证登录后的网页功能。
+
+### 公共服务的 DNS 与代理边界
 
 mixed/claude 模式也能保护普通系统 DNS 查询，但应用连接仍需使用系统代理或显式 HTTP/SOCKS 代理。浏览器应使用系统解析；独立的 DoH、VPN 解析器和不遵守系统代理的应用需要单独配置。Linux 的系统 DNS 需要手动指向 `127.0.0.1`。
 
@@ -466,6 +547,9 @@ HTTPS CDN 订阅服务的源码、部署模板和操作说明位于 [deployment/
 │
 ├── proxy-domains.txt           # 强制代理域名（入库）
 ├── direct-domains.txt          # 强制直连域名（入库）
+├── corp_network.py             # 企业域名 DNS 与出站规则生成（入库）
+├── corp-network.example.json   # 企业网络配置示例（入库）
+├── corp-network.json           # 本机企业域名与 DNS（.gitignore）
 ├── corp-bypass-domains.txt     # 代理绕过域名（.gitignore，本地特定）
 ├── cdn-ips.txt                 # CDN 优选 IP 缓存（.gitignore）
 │
@@ -476,6 +560,7 @@ HTTPS CDN 订阅服务的源码、部署模板和操作说明位于 [deployment/
 ├── .sing-box.pid               # PID 文件
 ├── .current-mode               # 当前模式
 ├── cache.db                    # sing-box 缓存
+├── tests/                      # 测试文件（含环境同步与 cfst 安装测试）
 │
 └── ruleset/                    # 规则集（入库，sb update 更新）
     ├── geosite-private.srs
@@ -493,6 +578,7 @@ HTTPS CDN 订阅服务的源码、部署模板和操作说明位于 [deployment/
 | DNS 服务器 | 用途 |
 |---|---|
 | `tls://8.8.8.8:853`（remote，TLS 名称 `dns.google`） | 默认，走代理出站 |
+| `sb-corp-dns`（可选，公司 UDP DNS） | 仅 `corp-network.json` 配置的域名，优先匹配 |
 
 - 显式代理域名、内置关键词和 Google 规则集优先使用 remote
 - 保留广告域名（geosite-category-ads-all）的 DNS 拒绝策略

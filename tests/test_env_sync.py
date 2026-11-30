@@ -1,4 +1,4 @@
-"""Run with: python3 -m unittest -v test_env_sync
+"""Run with: python3 -m unittest discover -s tests -p 'test_env_sync.py' -v
 
 Uses temporary configs and isolated local listeners; never changes system settings.
 """
@@ -15,16 +15,18 @@ import socket
 import socketserver
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import time
 import unittest
 from unittest.mock import patch
 
+REPO = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO))
 import lib
 
 
-REPO = Path(__file__).resolve().parent
 OLD_IP = '192.0.2.10'
 NEW_IP = '198.51.100.20'
 
@@ -596,7 +598,7 @@ class EnvSyncTests(unittest.TestCase):
             process.stdout.close()
 
     def shell_fixture(self):
-        for name in ('sb', 'lib.py', 'cdn.py', 'template_sync.py'):
+        for name in ('sb', 'lib.py', 'cdn.py', 'template_sync.py', 'corp_network.py'):
             shutil.copy2(REPO / name, self.root / name)
         commands = self.root / 'bin'
         commands.mkdir()

@@ -21,6 +21,7 @@ import urllib.parse
 import urllib.request
 
 from template_sync import merge_defaults
+from corp_network import apply_corp_network
 
 
 # ──────────────────────────── 平台抽象 ────────────────────────────
@@ -855,7 +856,7 @@ def cmd_build_run_config(
                 {'port': 53, 'action': 'hijack-dns'},
                 {'action': 'sniff'},
                 {'protocol': 'dns', 'action': 'hijack-dns'},
-            ] + encrypted_dns_rules + ([proxy_rule] if proxy_rule else []) + claude_rules + [
+            ] + encrypted_dns_rules + ([dict(direct_match, outbound='direct')] if direct_match else []) + ([proxy_rule] if proxy_rule else []) + claude_rules + [
                 {'action': 'resolve', 'strategy': resolve_strategy},
                 {'outbound': 'direct', 'ip_is_private': True}
             ],
@@ -863,6 +864,7 @@ def cmd_build_run_config(
         }
 
     _add_google_proxy_policy(config, dir_path)
+    apply_corp_network(config, dir_path, default_iface)
     _add_dns_domain_resolvers(config)
 
     _write_config(config, run_config, check_dir=dir_path)
