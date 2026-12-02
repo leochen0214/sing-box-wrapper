@@ -1,5 +1,4 @@
 # 始终走代理的域名（普通条目按后缀匹配；含 * 的条目按完整域名通配匹配）
-# claude 模式：这些域名、geosite-google 及内置 Claude 关键词/IP 规则走代理
 # mixed/tun 模式：强制代理（绕过 geoip/geosite 判断）
 
 # Claude / Anthropic：核心、MCP、CDN、认证、身份核验、监控和客服

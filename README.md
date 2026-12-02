@@ -71,7 +71,7 @@ sb -c config-dmit.json sync-template     # 指定配置
 sb -c config-custom.json sync-template /path/to/custom.template.json
 ```
 
-旧配置没有历史模板基线，首次登记会保留全部现有差异，不推断哪些字段曾被手改。以后每次启动 `sb` / `sb claude` / `sb tun`，会对比“上次模板默认值、当前基础配置、新版模板 + .env”进行三方合并：未修改的默认字段随模板更新；手动修改或删除的字段保留；新字段自动加入。DNS 上游、出站、入站和规则集按唯一 `tag` 合并。无 tag 的列表及有序分流规则列表若被手改，会整体保留并报告冲突，避免改变规则顺序。
+旧配置没有历史模板基线，首次登记会保留全部现有差异，不推断哪些字段曾被手改。以后每次启动 `sb` / `sb mixed` / `sb tun`，会对比“上次模板默认值、当前基础配置、新版模板 + .env”进行三方合并：未修改的默认字段随模板更新；手动修改或删除的字段保留；新字段自动加入。DNS 上游、出站、入站和规则集按唯一 `tag` 合并。无 tag 的列表及有序分流规则列表若被手改，会整体保留并报告冲突，避免改变规则顺序。
 
 CDN 优选 IP 和 selector/urltest 的选择状态独立保留；VPS IP 继续按已登记的 `.env` 绑定同步。模板若改变 VPS 出站绑定，会停止自动合并并提示人工检查。机场订阅、未登记外部配置不会自动套用模板。
 
@@ -95,7 +95,7 @@ sb tun                       # tun 模式，全局接管（sb 内部会对 sing-
 
 ### VPS 更换 IP
 
-只修改 `~/.config/sing-box-wrapper/.env` 中的 `VPS_IP`，再运行 `sb`、`sb claude`
+只修改 `~/.config/sing-box-wrapper/.env` 中的 `VPS_IP`，再运行 `sb`、`sb mixed`
 或 `sb tun` 即可，无需手改 `config.json` 或再次执行 `sb init`。
 
 启动时自动同步自建 VPS 的 Reality / ShadowTLS 地址及 TUN 的 IP 排除路由，
@@ -332,6 +332,10 @@ sb serve                                 # 起临时 HTTP 服务供 iPhone 拉�
 
 ### mixed vs tun
 
+日常使用 `sb` 或 `sb mixed`。原 `claude` 启动模式已移除；Claude、OpenAI、Google 的代理保护统一保留在 mixed/tun。mixed 自动检测默认网络接口，国外及未匹配流量默认代理，国内域名和手工白名单直连，企业服务使用独立公司 DNS。
+
+代理节点故障时，匹配代理的请求失败，不自动回退到直连或本地 DNS。这个保证限于进入 sb 的请求且 sb 正常运行的情况；sb 完全退出后会恢复系统代理/DNS，不提供系统防火墙级断网保护。
+
 | | mixed（默认） | tun |
 |---|---|---|
 | 命令 | `sb` 或 `sb mixed` | `sb tun` |
@@ -350,7 +354,7 @@ sb serve                                 # 起临时 HTTP 服务供 iPhone 拉�
 - `proxy-domains.txt` — 强制走代理的域名（插入到 geoip-cn 规则之前）
 - `direct-domains.txt` — 强制直连的域名（插入到 geosite-cn 规则之后）
 
-Google 服务使用内置的 `geosite-google` 规则集，在 mixed、tun、claude 中均优先于国内直连规则走 `proxy`，对应 DNS 优先选用经代理的 `remote`。规则集来自 [SagerNet sing-geosite](https://github.com/SagerNet/sing-geosite/tree/rule-set)，通过 `sb update` 更新，iOS 导出也包含此策略。常用 Google 域名及两个 Antigravity 更新服务仍保留在 `proxy-domains.txt` 中；新服务未被规则集覆盖时，可继续在该文件补充。实现、验证和日志解释见 [Google 服务代理分流](docs/google-proxy-routing.md)。
+Google 服务使用内置的 `geosite-google` 规则集，在 mixed、tun 中均优先于国内直连规则走 `proxy`，对应 DNS 优先选用经代理的 `remote`。规则集来自 [SagerNet sing-geosite](https://github.com/SagerNet/sing-geosite/tree/rule-set)，通过 `sb update` 更新，iOS 导出也包含此策略。常用 Google 域名及两个 Antigravity 更新服务仍保留在 `proxy-domains.txt` 中；新服务未被规则集覆盖时，可继续在该文件补充。实现、验证和日志解释见 [Google 服务代理分流](docs/google-proxy-routing.md)。
 
 普通条目保持后缀匹配，例如 `example.com` 包含它的所有子域名。含 `*` 的条目按完整域名通配匹配，`*` 可以匹配任意字符（包含多级子域），例如 `antigravity-cli-auto-updater-*.run.app` 可覆盖服务编号和区域变化，且不会匹配其他前缀的 Cloud Run 服务。`*.example.com` 只匹配子域名，不包含根域名 `example.com`。运行配置的路由、DNS 强制代理规则和 iOS 路由导出均支持这些条目。
 
@@ -371,13 +375,13 @@ curl -x socks5h://127.0.0.1:10887 https://myip.ipip.net  # 应返回国内 IP（
 curl https://ifconfig.me
 ```
 
-三个桌面模式均监听 `127.0.0.1:53`，将系统 DNS 交给 sing-box；模板默认经代理访问 Google DoT (`8.8.8.8:853`)，没有国内 DNS 回退，显式配置的企业内网域名使用下述独立解析规则。DNS 默认使用 `ipv4_only`，避免当前节点不可用的 IPv6 出口影响应用；TUN 仍接管 IPv6 流量。macOS 启动时自动保存物理网络服务的 DNS 设置并改为 `127.0.0.1`，停止时恢复；恢复文件为 `.system-dns-before-sb.json`。若进程被强制终止，可运行 `sb stop` 恢复 DNS。
+mixed、tun 模式均监听 `127.0.0.1:53`，将系统 DNS 交给 sing-box；模板默认经代理访问 Google DoT (`8.8.8.8:853`)，仅国内域名和直连白名单使用本地 DNS，公共解析失败不回退到本地 DNS；企业内网域名使用下述独立解析规则。DNS 默认使用 `ipv4_only`，避免当前节点不可用的 IPv6 出口影响应用；TUN 仍接管 IPv6 流量。macOS 启动时自动保存物理网络服务的 DNS 设置并改为 `127.0.0.1`，停止时恢复；恢复文件为 `.system-dns-before-sb.json`。若进程被强制终止，可运行 `sb stop` 恢复 DNS。
 
 ### 公司内网 DNS：原因、配置与排查
 
 公司内网服务出现 `lookup ... SERVFAIL` / `NXDOMAIN` 时，应同时检查域名解析和流量出站。例如 `console.internal.example.com`、`assistant.example.com`、`api.workspace.example.com` 在办公网内可能需要公司 DNS 返回内部地址；公共 DNS 可能返回不存在或解析失败。以下域名和路径均为示例，使用时替换为实际服务地址。即使日志显示 `outbound/direct`，也不能说明使用了公司 DNS。
 
-`direct-domains.txt` 只控制连接是否直连，不会为域名指定企业 DNS。仅加入 `internal.example.com` 不能解决上面的解析故障。处理方式是为明确的公司域名同时指定企业 DNS 和企业网络出站，公共域名继续遵循原有 DNS 与代理策略。
+`direct-domains.txt` 控制连接直连，并使用普通本地 DNS；它不会为域名指定企业 DNS。仅加入 `internal.example.com` 不能保证使用公司 DNS，因而可能仍有解析故障。处理方式是为明确的公司域名同时指定企业 DNS 和企业网络出站，公共域名继续遵循原有 DNS 与代理策略。
 
 在仓库目录创建本机配置：
 
@@ -409,8 +413,8 @@ chmod 600 corp-network.json
 `corp-network.json` 已被 git 忽略；入库维护的是通用示例和 `corp_network.py`。修改配置后重启正在使用的模式，例如：
 
 ```bash
-sb stop && sb claude
-# 使用 mixed 或 tun 时，分别改为 sb mixed 或 sb tun
+sb stop && sb mixed
+# 需要 TUN 接管时改为 sb tun
 ```
 
 运行时由 `lib.py` 调用 `corp_network.py` 生成以下规则，不需要手工修改 `.config-run.json`：
@@ -422,7 +426,7 @@ sb stop && sb claude
 | 企业服务连接 | 在通用 `resolve` 动作之前匹配域名；若运行配置已发现 `corp-proxy`，沿用公司 PAC 代理，否则使用 `sb-corp-direct`，并将它的域名解析器固定为 `sb-corp-dns` |
 | 公共服务 | 不修改 `dns.final` 和既有公共 DNS 上游；Google、OpenAI、Claude 等已配置的代理域名继续使用经代理的 `remote` 加密 DNS |
 
-`claude` 模式也保留 `direct-domains.txt` 的规则。公司 DNS 使用物理接口上的明文 UDP 53 是此内网方案的预期行为；范围限于 `corp-network.json` 中配置的域名。公共服务的 DNS 泄漏检查应单独观察对应的测试域名。
+`direct-domains.txt` 同时用于直连路由和本地 DNS 规则。公司 DNS 使用物理接口上的明文 UDP 53 是此内网方案的预期行为；范围限于 `corp-network.json` 中配置的域名。公共服务的 DNS 泄漏检查应单独观察对应的测试域名。
 
 `dhcp` 在生成运行配置时读取地址，不会持续监听网络切换，也不会在多个公司 DNS 之间自动探活切换。没有 DHCP DNS、使用其他系统或需要 VPN 专用 DNS 时，将 `dns_server` 改为实际可达的公司 DNS IP；不要填写 `127.0.0.1` 或 `::1`。企业 VPN、XAgent 或网络准入仍须可用。离开办公网后，固定的企业解析规则可能不可用；暂不需要该功能时可将 `corp-network.json` 移出仓库目录，再重启当前模式。
 
@@ -446,23 +450,25 @@ curl --noproxy '' -x http://127.0.0.1:10887 --max-time 15 -o /dev/null -sS \
 
 若本机查询仍返回 `SERVFAIL` / `NXDOMAIN`，将 `dig` 的 `@127.0.0.1` 换为实际公司 DNS IP 对照：公司 DNS 也失败时，检查办公网络、VPN 或上游解析；仅本机失败时，确认配置文件、域名范围和重启是否生效。解析成功但连接超时时，继续检查公司路由、PAC 和网络准入；添加直连域名不能代替这些条件。
 
-本次修复后，实际办公环境中的公司域名经本机 DNS 查询已返回 `NOERROR`，两个内网页面经正式代理访问返回 HTTP 302，说明可连接并收到跳转响应，登录后的页面功能仍需在浏览器确认。以上示例地址不属于实际测试对象。自动化覆盖包括三个模式的规则生成、DHCP DNS 发现及独立 sing-box 实例的实际 DNS/HTTP 请求，可运行 `python3 -m unittest discover -s tests -p 'test_corp_network.py' -v`。
+本次修复后，实际办公环境中的公司域名经本机 DNS 查询已返回 `NOERROR`，两个内网页面经正式代理访问返回 HTTP 302，说明可连接并收到跳转响应，登录后的页面功能仍需在浏览器确认。以上示例地址不属于实际测试对象。自动化覆盖包括 mixed、tun 的规则生成、DHCP DNS 发现及独立 sing-box 实例的实际 DNS/HTTP 请求，可运行 `python3 -m unittest discover -s tests -p 'test_corp_network.py' -v`。
 
-本次还完成了物理网卡 `en0` 和回环接口 `lo0` 的实际抓包：为 Google、Google Chat、ChatGPT、OpenAI API/资源及 Claude/Anthropic 共 10 个域名生成随机子域名，分别通过正式运行的 `127.0.0.1:53` 发起 UDP A、UDP AAAA 和 TCP A 查询，共 30 项，以避免 DNS 缓存掩盖上游查询。所有测试查询均在回环接口上捕获，在物理网卡上未观察到对应的明文 TCP/UDP 53 查询；经本机解析器和直接向公司 DNS 发起的两项企业域名对照均在物理网卡上捕获。查询均收到 `NOERROR` 或预期的 `NXDOMAIN` 响应，两处抓包均正常结束，内核丢包数为 0。原始 pcap 和 JSON 报告保存在本机被 git 忽略的 `backups/dns-capture-*` 私有目录中。
+统一 mixed 后，还完成了物理网卡 `en0` 和回环接口 `lo0` 的实际抓包：为 Google、Google Chat、ChatGPT、OpenAI API/资源、Claude/Anthropic、Net.Coffee 及未列入代理名单的测试域名共 12 个域名生成随机子域名，分别通过正式运行的 `127.0.0.1:53` 发起 UDP A、UDP AAAA 和 TCP A 查询，共 36 项，以避免 DNS 缓存掩盖上游查询。所有测试查询均在回环接口上捕获，在物理网卡上未观察到对应的明文 TCP/UDP 53 查询；经本机解析器和直接向公司 DNS 发起的两项企业域名对照均在物理网卡上捕获。查询均收到 `NOERROR` 或预期的 `NXDOMAIN` 响应，两处抓包均正常结束，内核丢包数为 0。原始 pcap 和 JSON 报告保存在本机被 git 忽略的 `backups/dns-capture-*` 私有目录中。
+
+独立 Chromium 浏览器通过正式 mixed HTTP 代理访问 Net.Coffee 并执行快速检测，页面显示美国出口，5 个 DNS 解析器均为 Google 美国节点，未报告 DNS 泄漏。此次浏览器使用临时配置，不改变现有浏览器的安全 DNS、扩展或账号设置；现有浏览器需按自己的实际配置另测。隔离实例的实际请求测试还验证了国内域名/白名单的本地 DNS 与直连、公共域名默认代理，以及代理连接或远程 DNS 故障时不回退到直连或本地解析。
 
 上述抓包结论仅覆盖本次通过 sb 本机 DNS 入口发起的测试查询，不代表所有应用、其他接口、独立 DoH/VPN 解析器或 VPS 侧 DNS 均已验证，也没有验证登录后的网页功能。
 
 ### 公共服务的 DNS 与代理边界
 
-mixed/claude 模式也能保护普通系统 DNS 查询，但应用连接仍需使用系统代理或显式 HTTP/SOCKS 代理。浏览器应使用系统解析；独立的 DoH、VPN 解析器和不遵守系统代理的应用需要单独配置。Linux 的系统 DNS 需要手动指向 `127.0.0.1`。
+mixed 模式也能保护普通系统 DNS 查询，但应用连接仍需使用系统代理或显式 HTTP/SOCKS 代理。浏览器应使用系统解析；独立的 DoH、VPN 解析器和不遵守系统代理的应用需要单独配置。Linux 的系统 DNS 需要手动指向 `127.0.0.1`。
 
-应用通过 sb 访问 Google 加密 DNS 时，`dns.google` 以及 Google Public DNS 固定 IPv4/IPv6 地址上的 TCP 443/853 会强制走代理，避免 claude 的默认直连使 DoH/DoT 超时。规则只覆盖这些端点；应用完全绕过 sb 的请求仍需单独配置。
+应用通过 sb 访问 Google 加密 DNS 时，`dns.google` 以及 Google Public DNS 固定 IPv4/IPv6 地址上的 TCP 443/853 会强制走代理，避免这些地址被国内或直连规则误分流。规则只覆盖这些端点；应用完全绕过 sb 的请求仍需单独配置。
 
-DNS 泄漏检查：浏览器访问 <https://browserleaks.com/dns>，确认没有本地运营商解析器。Google 的实际递归服务器地址可能不同于入口 `8.8.8.8`；同时抓取物理网卡上的 DNS 流量，确认测试域名没有通过明文 TCP/UDP 53 端口发出。
+DNS 泄漏检查：浏览器访问 <https://ip.net.coffee/dns/> 或 <https://browserleaks.com/dns>，测试域名应通过 remote 解析。国内或企业域名按规则使用本地/公司 DNS 属于预期行为；若测试页出现本地解析器，应排查测试域名规则、浏览器独立 DoH 及代理绕过。Google 的实际递归服务器地址可能不同于入口 `8.8.8.8`；同时抓取物理网卡上的 DNS 流量，确认测试域名没有通过明文 TCP/UDP 53 端口发出。
 
 ### Antigravity 代理配置（macOS）
 
-先运行 `sb mixed` 或 `sb claude`，两款应用均使用 HTTP 代理 `http://127.0.0.1:10887`。
+先运行 `sb mixed`，两款应用均使用 HTTP 代理 `http://127.0.0.1:10887`。
 
 **Antigravity IDE**
 
@@ -489,7 +495,7 @@ fi
 
 完整退出 Antigravity，再从 Dock 或应用程序目录重新打开。
 
-切换 mixed/claude 无需修改上述设置。若修改 sb 代理端口，同步修改 IDE 的 `http.proxy` 和 `antigravity-proxy.zsh` 中的端口；仓库安装在其他目录时，调整 `.zshrc` 中的脚本路径。
+使用 mixed 无需修改上述设置。若修改 sb 代理端口，同步修改 IDE 的 `http.proxy` 和 `antigravity-proxy.zsh` 中的端口；仓库安装在其他目录时，调整 `.zshrc` 中的脚本路径。
 
 ---
 
@@ -510,7 +516,6 @@ sb subscription --help           # HTTPS CDN 订阅服务：探测池、准备�
 # 启动 / 停止
 sb [mixed]                        # 系统代理模式（默认）
 sb tun                            # TUN 全局模式（内部自动 sudo，勿加前缀）
-sb claude                         # Google、proxy-domains.txt 及内置 Claude 规则走代理
 sb stop                           # 停止
 sb status                         # 查看状态
 sb -c file.json mixed             # 指定配置文件
@@ -578,21 +583,22 @@ HTTPS CDN 订阅服务的源码、部署模板和操作说明位于 [deployment/
 | DNS 服务器 | 用途 |
 |---|---|
 | `tls://8.8.8.8:853`（remote，TLS 名称 `dns.google`） | 默认，走代理出站 |
+| `223.5.5.5`（local） | 国内域名和直连白名单 |
 | `sb-corp-dns`（可选，公司 UDP DNS） | 仅 `corp-network.json` 配置的域名，优先匹配 |
 
 - 显式代理域名、内置关键词和 Google 规则集优先使用 remote
 - 保留广告域名（geosite-category-ads-all）的 DNS 拒绝策略
-- 模板中的其余域名也使用 remote；已有配置若含国内 DNS 策略，Google 规则优先于它
+- 国内域名规则集和直连白名单使用 local；其他域名默认 remote，显式代理及 Google 规则优先
 
 **路由规则：**
 
-DNS 入口先劫持到内部解析器，显式代理域名和内置 Claude 关键词优先匹配。mixed/tun 保留 UDP 443 和广告拒绝规则，`geosite-google → proxy` 在国内及私网直连规则之前，Google Public DNS 的 TCP 443/853 另有固定 IP 代理规则。mixed 会先匹配域名，再 resolve，再匹配 IP。mixed/tun 默认出口为 proxy；claude 保留这些 Google 和显式代理规则，其他流量默认直连（检测到公司 PAC 时使用公司代理）。
+DNS 入口先劫持到内部解析器，显式代理域名和内置 Claude 关键词优先匹配。mixed/tun 保留 UDP 443 和广告拒绝规则，`geosite-google → proxy` 在国内及私网直连规则之前，Google Public DNS 的 TCP 443/853 另有固定 IP 代理规则。mixed 会先匹配域名，再 resolve，再匹配 IP。mixed/tun 的模板默认出口为 proxy，默认节点为 proxy-cdn。企业 PAC 只用于明确配置的企业域名，不能接管公共默认出口。
 
 ### Tun 模式 route_exclude_address
 
 tun 入站中 `route_exclude_address` 包含 VPS IP 是 tun 模式正常工作的前提。
 
-原因：macOS 上 sing-box 的 `auto_detect_interface` 对自身出站不生效。不排除 VPS IP 会导致代理发往 VPS 的连接被 tun 捕获送回 sing-box，形成路由环路。
+TUN 下需要避免连接代理服务器的流量再次进入 TUN。保留代理地址的排除项，并配合网络接口检测，可以避免路由回环；mixed 不创建 TUN，不依赖这些排除项。自动接口检测选择物理出口接口，DNS 是否经代理仍由 DNS 上游及分流规则决定。
 
 - **自建 VPS 配置**：`config.template.json` 中使用 `${VPS_IP}/32` 占位符，`sb init` 自动替换
 - **订阅配置**：`sb sub` 自动收集所有节点 IP 填入此列表

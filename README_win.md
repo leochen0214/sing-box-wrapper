@@ -180,7 +180,8 @@ curl.exe https://myip.ipip.net
 
 # DNS 泄漏检查
 # 浏览器访问 https://browserleaks.com/dns
-# 确认 DNS 服务器为 8.8.8.8 而非国内 DNS
+# 确认测试域名使用预期公共解析器，未出现本地运营商解析器
+# 显示的递归解析器 IP 不一定等于入口地址 8.8.8.8
 ```
 
 ## 与 macOS 版的差异
@@ -193,7 +194,6 @@ curl.exe https://myip.ipip.net
 | DNS 检测 | `scutil --dns` | `Get-DnsClientServerAddress` |
 | 接口检测 | `route -n get default` | `Get-NetRoute` + `Get-NetAdapter` |
 | 错误日志 | 终端直接输出 stderr | 重定向到 `.sing-box.log` |
-| claude 模式 | 支持（PAC 代理自动检测） | 不支持 |
 | 并行 IP 测试 | bash `&` + `wait` | `ForEach-Object -Parallel` |
 
 ## 故障排查

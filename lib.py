@@ -740,10 +740,11 @@ def _add_google_proxy_policy(config: dict, dir_path: str) -> None:
     if any(s.get('tag') == 'remote' for s in dns.get('servers', [])):
         dns_rule = {'rule_set': [tag], 'server': 'remote'}
         dns_rules = dns.setdefault('rules', [])
-        if dns_rule not in dns_rules:
-            index = next((i for i, r in enumerate(dns_rules)
-                          if r.get('server') and r['server'] != 'remote'), len(dns_rules))
-            dns_rules.insert(index, dns_rule)
+        # A newly injected direct whitelist can overlap Google domains.
+        dns_rules[:] = [rule for rule in dns_rules if rule != dns_rule]
+        index = next((i for i, r in enumerate(dns_rules)
+                      if r.get('server') and r['server'] != 'remote'), len(dns_rules))
+        dns_rules.insert(index, dns_rule)
 
 
 def cmd_build_run_config(
@@ -753,16 +754,25 @@ def cmd_build_run_config(
     cmd: str,
     default_iface: str,
 ) -> None:
+    if cmd not in ('mixed', 'tun'):
+        raise ValueError('启动模式仅支持 mixed 或 tun；原 claude 策略已合并到 mixed')
     config = _load_synced_config(base_config, check_dir=dir_path)
 
     # 读取域名文件注入自定义路由规则（编辑后重启即生效，无需 sb init）
     proxy_match = _read_domain_matchers(dir_path, 'proxy-domains.txt')
     direct_match = _read_domain_matchers(dir_path, 'direct-domains.txt')
-    if any(s.get('tag') == 'remote' for s in config.get('dns', {}).get('servers', [])):
-        config['dns'].setdefault('rules', [])[0:0] = [
+    dns_tags = {s.get('tag') for s in config.get('dns', {}).get('servers', [])}
+    dns_rules = []
+    if 'remote' in dns_tags:
+        dns_rules += [
             *([dict(proxy_match, server='remote')] if proxy_match else []),
             {'domain_keyword': ['datadog', 'sentry', 'sift'], 'server': 'remote'},
         ]
+    if direct_match and 'local' in dns_tags:
+        # Explicit proxy/Google rules take priority when lists overlap.
+        dns_rules.append(dict(direct_match, server='local'))
+    if dns_rules:
+        config['dns'].setdefault('rules', [])[0:0] = dns_rules
     rules = config.get('route', {}).get('rules', [])
     proxy_rule = dict(proxy_match, outbound='proxy') if proxy_match else None
     if proxy_rule:
@@ -772,14 +782,12 @@ def cmd_build_run_config(
         idx = next((i for i, r in enumerate(rules) if 'geosite-cn' in r.get('rule_set', [])), len(rules) - 1)
         rules.insert(idx + 1, dict(direct_match, outbound='direct'))
 
-    default_iface_val = default_iface or None
     resolve_strategy = config.get('dns', {}).get('strategy', 'prefer_ipv4')
 
     # 桌面模式提供本机 DNS；系统解析也能进入代理，而不依赖应用使用 SOCKS。
     # 仅在生成桌面运行配置时添加，避免导出到 iOS。
     local_dns = {'type': 'direct', 'tag': 'dns-in', 'listen': '127.0.0.1', 'listen_port': 53}
     config['inbounds'] = [ib for ib in config['inbounds'] if ib.get('tag') != 'dns-in'] + [local_dns]
-    dns_resolver = config.get('route', {}).get('default_domain_resolver')
     claude_rules = [
         {'outbound': 'proxy', 'domain_keyword': ['datadog', 'sentry', 'sift']},
         {'outbound': 'proxy', 'ip_cidr': ['160.79.104.0/21', '2607:6bc0::/32']},
@@ -814,54 +822,8 @@ def cmd_build_run_config(
             else:
                 domain_rules.append(r)
         config['route']['rules'] = domain_rules + [{'action': 'resolve', 'strategy': resolve_strategy}] + ip_rules
-        if default_iface_val:
-            config['route'].pop('auto_detect_interface', None)
-            config['route']['default_interface'] = default_iface_val
-    elif cmd == 'claude':
-        config['inbounds'] = [ib for ib in config['inbounds'] if ib['type'] != 'tun']
-        # 检测公司 PAC 代理（macOS 专属，从 networksetup 拿 PAC URL → 解析 PROXY host:port）
-        # Linux 上没有等价机制，跳过。如需支持可后续在 .env 加 CORP_PAC_URL 字段。
-        corp_proxy = None
-        if sys.platform == 'darwin':
-            try:
-                pac_url = subprocess.check_output(
-                    ['networksetup', '-getautoproxyurl', 'Wi-Fi'], text=True)
-                pac_match = re.search(r'URL:\s*(http\S+)', pac_url)
-                if pac_match:
-                    pac_content = urllib.request.urlopen(pac_match.group(1), timeout=3).read().decode()
-                    proxy_match = re.search(r'PROXY\s+([\w.-]+):(\d+)', pac_content)
-                    if proxy_match:
-                        corp_proxy = (proxy_match.group(1), int(proxy_match.group(2)))
-            except Exception:
-                pass
-        # 保留基础配置的 DNS 策略，不能因切换模式恢复本地解析。
-        route_final = 'direct'
-        if corp_proxy:
-            config['outbounds'].append({
-                'type': 'http', 'tag': 'corp-proxy',
-                'server': corp_proxy[0], 'server_port': corp_proxy[1]
-            })
-            route_final = 'corp-proxy'
-        route_iface = (
-            {'default_interface': default_iface_val}
-            if default_iface_val else {'auto_detect_interface': True}
-        )
-        config['route'] = {
-            **route_iface,
-            **({'default_domain_resolver': dns_resolver} if dns_resolver else {}),
-            # DNS 策略沿用基础配置时，也要保留它引用的 rule-set。
-            'rule_set': config.get('route', {}).get('rule_set', []),
-            'rules': [
-                {'inbound': ['dns-in'], 'action': 'hijack-dns'},
-                {'port': 53, 'action': 'hijack-dns'},
-                {'action': 'sniff'},
-                {'protocol': 'dns', 'action': 'hijack-dns'},
-            ] + encrypted_dns_rules + ([dict(direct_match, outbound='direct')] if direct_match else []) + ([proxy_rule] if proxy_rule else []) + claude_rules + [
-                {'action': 'resolve', 'strategy': resolve_strategy},
-                {'outbound': 'direct', 'ip_is_private': True}
-            ],
-            'final': route_final
-        }
+        config['route'].pop('default_interface', None)
+        config['route']['auto_detect_interface'] = True
 
     _add_google_proxy_policy(config, dir_path)
     apply_corp_network(config, dir_path, default_iface)

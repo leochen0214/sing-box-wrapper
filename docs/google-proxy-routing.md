@@ -1,6 +1,6 @@
 # Google 服务代理分流
 
-日期：2026-11-28。适用：mixed、claude、tun；公网验证覆盖 mixed 和 claude。
+日期：2026-11-28。以下包含当时 mixed、claude、tun 的历史验证记录。2026-11-30 起 claude 启动模式已移除，日常使用 mixed；Google 和 Claude 服务的代理规则继续保留在 mixed/tun。
 
 ## 之前的规则是否生效
 
@@ -23,7 +23,7 @@
 
 ## 验证
 
-`python3 -m unittest -q test_env_sync test_cfst_install`：45 项通过。测试启动隔离实例，通过两个本机模拟上游观察真实出口，在 mixed、tun、claude 生成规则中确认 Google 域名优先于模拟的国内直连规则，其他地址及端口维持默认分流；验证 Google DNS 选择 remote、无关域名仍选择 local。tun 的此项测试保留生成的路由，但移除 TUN 入站后从临时 mixed 入口发起，不涉及系统 TUN 接管。另验证 iOS 导出包含 Google 规则及远程规则集。
+`python3 -m unittest tests.test_env_sync tests.test_cfst_install -q`：45 项通过。测试启动隔离实例，通过两个本机模拟上游观察真实出口，在 mixed、tun、claude 生成规则中确认 Google 域名优先于模拟的国内直连规则，其他地址及端口维持默认分流；验证 Google DNS 选择 remote、无关域名仍选择 local。tun 的此项测试保留生成的路由，但移除 TUN 入站后从临时 mixed 入口发起，不涉及系统 TUN 接管。另验证 iOS 导出包含 Google 规则及远程规则集。
 
 公网测试使用独立临时端口，不切换正式实例模式，不修改正式运行文件或系统 DNS。
 

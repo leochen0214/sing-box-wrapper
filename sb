@@ -1,10 +1,9 @@
 #!/bin/bash
 # sb - sing-box 模式切换启动器
-# 用法：sb [-c config_file] [mixed|tun|claude|stop|status|...]
+# 用法：sb [-c config_file] [mixed|tun|stop|status|...]
 #
 #   mixed  (默认) - 绕过大陆IP，系统代理 127.0.0.1:<port>（端口从 config.json 读取）
 #   tun            - 绕过大陆IP，TUN 全局接管（需要 root）
-#   claude         - 仅 Claude 域名走代理，其余直连（公司网络用）
 
 set -euo pipefail
 
@@ -338,12 +337,14 @@ restart_running_mode() {
     is_running && [ -f "$MODE_FILE" ] || return 0
     local mode last_cfg
     mode=$(current_mode)
+    # Migrate records written by launchers predating the unified mixed policy.
+    [ "$mode" != "claude" ] || mode=mixed
     echo "重启 $mode 模式以生效..."
     if [ -f "$LAST_CONFIG_FILE" ]; then
         last_cfg=$(cat "$LAST_CONFIG_FILE")
         exec "$0" -c "$last_cfg" "$mode"
     else
-        # 第一次（无启动记录）：直接 sb mixed/tun/claude，等价用户首次跑 sb
+        # 第一次（无启动记录）：直接 sb mixed/tun，等价用户首次跑 sb
         exec "$0" "$mode"
     fi
 }
@@ -353,6 +354,7 @@ port_in_use() { os_port_in_use "$1"; }
 
 mode_is_proxy() {
     local m; m=$(current_mode)
+    # Recognize an old record only to clean up its system proxy on migration.
     [ "$m" = "mixed" ] || [ "$m" = "claude" ]
 }
 
@@ -442,7 +444,7 @@ CMD="${1:-mixed}"
 # 与 CDN 提交共享短期状态锁。exec 重启沿用相同 PID，允许锁重入。
 release_state_lock() { python3 "$DIR/cdn.py" internal unlock "$DIR" "$$"; }
 case "$CMD" in
-    mixed|tun|claude|stop|select|log|init|import|sub|update|sync-template)
+    mixed|tun|stop|select|log|init|import|sub|update|sync-template)
         python3 "$DIR/cdn.py" internal lock "$DIR" "$$"
         trap release_state_lock EXIT
         if [ -f "$DIR/.cdn-switch.json" ] && [ "$CMD" != "stop" ]; then
@@ -804,17 +806,16 @@ http.createServer((req, res) => {
         lib select-node "$BASE_CONFIG" "${2:-}"
         exit 0
         ;;
-    mixed|tun|claude)
+    mixed|tun)
         ;;
     *)
-        echo "用法: sb [-c config_file] [init|import|mixed|tun|claude|stop|status|env|log|cdn|check|update|export|serve|sub|subscription|sync-template|select]"
+        echo "用法: sb [-c config_file] [init|import|mixed|tun|stop|status|env|log|cdn|check|update|export|serve|sub|subscription|sync-template|select]"
         echo ""
         echo "  init [profile] 从模板 + .env 生成配置（如 sb init dmit）"
         echo "  import [name]  从 VPS 提取 s-ui 凭据到 .env[.name]"
         echo "  -c file        指定配置文件（默认 config.json）"
         echo "  mixed  (默认) 绕过大陆IP，系统代理 127.0.0.1:${PROXY_PORT:-?}"
         echo "  tun            绕过大陆IP，TUN 全局接管（需要 root）"
-        echo "  claude         仅 Claude 域名走代理，其余直连（公司网络用）"
         echo "  export [name]  生成 iPhone sing-box 配置（如 sb export dmit）"
         echo "  serve [name]   导出并起临时 HTTP 服务供 iPhone 拉取"
         echo "  sub <url> [name]  订阅转换（有 name 则生成 config-<name>.json）"

@@ -1,6 +1,6 @@
 # 备用订阅与 VPS 换 IP 操作
 
-2026-11-01 检查环境：本机 sing-box 1.12.22；当前主配置为 config.json，运行模式为 claude。
+历史检查环境：本机 sing-box 1.12.22，主配置为 config.json。当时使用的 claude 启动模式已移除，以下操作统一使用 mixed；企业 DNS 和代理保护由 mixed 提供。
 
 ## 已准备的备用配置
 
@@ -15,13 +15,7 @@ CDN 节点仍依赖它们各自的源站，不能把订阅地址可访问等同�
 
 ### 故障时直接启用缓存
 
-在任意目录执行，沿用当前公司网络模式：
-
-```bash
-sb -c ~/.config/sing-box-wrapper/config-backup.json claude
-```
-
-普通系统代理模式：
+在任意目录执行，使用统一的 mixed 系统代理模式：
 
 ```bash
 sb -c ~/.config/sing-box-wrapper/config-backup.json mixed
@@ -34,7 +28,7 @@ sb -c ~/.config/sing-box-wrapper/config-backup.json mixed
 恢复自建 VPS：
 
 ```bash
-sb claude
+sb mixed
 ```
 
 ### 更新备用订阅
@@ -46,7 +40,7 @@ cd ~/.config/sing-box-wrapper
 sb sub '完整订阅URL（含 token）' backup
 sb -c config-backup.json select auto
 sing-box check -c config-backup.json
-sb -c config-backup.json claude
+sb -c config-backup.json mixed
 ```
 
 `sub` 会重新生成配置，默认选第一个节点，所以更新后需重新执行 `select auto`。
@@ -95,12 +89,12 @@ sb -c config-backup.json claude
 
    ```bash
    cd ~/.config/sing-box-wrapper
-   sb claude
+   sb mixed
    ```
 
    启动时会同步当前配置的直连地址和 TUN 的 route_exclude_address，保留 CDN 优选地址、
    节点选择和其他设置；新配置校验通过后才停止旧实例，失败时保留现有连接。
-   `sb -c config-dmit.json claude`、`sb check` 和 `sb export dmit` 同样会读取最新 IP。
+   `sb -c config-dmit.json mixed`、`sb check` 和 `sb export dmit` 同样会读取最新 IP。
    旧 `.env.vps` 属于另一个历史 profile，仅仍在使用时才需单独处理。
 
 6. 验证网站、代理及使用该 VPS 的其他设备。iPhone/OpenWrt 中写死 IP 的配置也需更新；

@@ -4,7 +4,7 @@
 
 本文记录 Antigravity IDE 的修复；其中的后台 READY 和账号连通性验证不代表独立 Antigravity App 的代理状态。独立 App 的环境配置及 mixed/claude 实测结果见 [独立 App 代理配置](antigravity-app-proxy.md)。
 
-后续已补入 `geosite-google`，在三个桌面模式中优先代理 Google 域名；同时新增 `antigravity-ide-auto-updater-*.run.app`，与下文记录的 CLI 更新域名一并覆盖。最新配置、45 项回归及两模式公网验证见 [Google 服务代理分流](google-proxy-routing.md)。下文按排查阶段记录当时结果。
+后续已补入 `geosite-google`，在桌面模式中优先代理 Google 域名；同时新增 `antigravity-ide-auto-updater-*.run.app`，与下文记录的 CLI 更新域名一并覆盖。最新配置、45 项回归及两模式公网验证见 [Google 服务代理分流](google-proxy-routing.md)。下文按排查阶段记录当时结果。
 
 ## 问题与结论
 
@@ -61,7 +61,7 @@ Antigravity 的关键域名覆盖如下：
 | Antigravity 网站 | `antigravity.google` |
 | IDE 后端更新清单 | `antigravity-cli-auto-updater-*.run.app`（覆盖服务编号和区域变化） |
 
-最后一项在本次检查中补入，避免 claude 模式把该请求交给默认出口。修改名单后，重新运行需要的 `sb mixed` 或 `sb claude` 才会加载新规则。证书校验保持开启。
+最后一项在本次检查中补入，避免 claude 模式把该请求交给默认出口。修改名单后，重新运行 `sb mixed` 才会加载新规则。证书校验保持开启。
 
 随后将更新清单的固定域名改为上述通配符。`proxy-domains.txt` 和 `direct-domains.txt` 中，普通条目保持后缀匹配；含 `*` 的条目转换为大小写不敏感、完整域名匹配的 `domain_regex`，同时用于运行时路由、代理 DNS 选择和 iOS 路由导出。编号或区域变化不再需要逐个更新域名；若服务前缀或 `.run.app` 后缀改变，仍需修改规则。通配符不会扩大成所有 `run.app` 服务均走代理。
 
@@ -104,7 +104,7 @@ OAuth 的 `404` 只验证接口连通性，含义同下文。测试前后已核�
 | Google DoH | HTTP `200`、DNS `Status=0`，约 1.40 秒 |
 | Google DoT | 通过 sb 建立 `8.8.8.8:853` TLS 隧道，校验 `dns.google` 的证书，并收到正常 DNS 应答，约 2.71 秒 |
 
-DoT 测试使用系统 CA，未关闭证书校验。运行配置变更及验证结果保存在 `backups/google-dns-routing-20261128-180100/`，其中包含变更前后配置和 `verification.json`。这次修复已应用至正式实例，无需再次重启；后续运行 `sb claude` 也会由更新后的代码生成相同分流策略。
+DoT 测试使用系统 CA，未关闭证书校验。运行配置变更及验证结果保存在 `backups/google-dns-routing-20261128-180100/`，其中包含变更前后配置和 `verification.json`。这次修复已应用至正式实例，无需再次重启；后续使用 `sb mixed` 加载分流策略；原 claude 启动模式已移除。
 
 ## 为什么也能覆盖后台代理
 

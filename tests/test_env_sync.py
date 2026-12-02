@@ -318,7 +318,7 @@ class EnvSyncTests(unittest.TestCase):
         self.assertEqual(json.loads(exported.read_text())['outbounds'][1]['server'], '198.51.100.21')
 
     def test_all_runtime_modes_use_updated_ip(self):
-        for mode in ('mixed', 'tun', 'claude'):
+        for mode in ('mixed', 'tun'):
             with self.subTest(mode=mode):
                 run = self.root / f'run-{mode}.json'
                 with patch.object(lib, '_detect_sys_dns', return_value=None), \
@@ -364,7 +364,7 @@ class EnvSyncTests(unittest.TestCase):
         source['route']['default_domain_resolver'] = 'local'
         for contents in ('antigravity-cli-auto-updater-*.run.app\n', '# empty\n'):
             (self.root / 'proxy-domains.txt').write_text(contents)
-            for mode in ('mixed', 'claude'):
+            for mode in ('mixed',):
                 with self.subTest(mode=mode, contents=contents):
                     run = self.root / 'run.json'
                     with patch.object(lib, '_load_synced_config', return_value=copy.deepcopy(source)), \
@@ -397,7 +397,7 @@ class EnvSyncTests(unittest.TestCase):
         self.assertTrue(any(re.search(p, 'antigravity-cli-auto-updater-123.eu.run.app')
                             for p in custom['domain_regex']))
 
-    def test_claude_starts_and_enforces_preserved_dns_ruleset(self):
+    def test_mixed_starts_and_enforces_preserved_dns_ruleset(self):
         source = copy.deepcopy(self.original)
         source['route']['rule_set'] = [{
             'tag': 'dns-ads', 'type': 'local', 'format': 'source', 'path': 'dns-ads.json',
@@ -409,7 +409,7 @@ class EnvSyncTests(unittest.TestCase):
         self.base.write_text(json.dumps(source))
         run = self.root / 'run.json'
         with patch.object(lib.sys, 'platform', 'linux'), contextlib.redirect_stderr(io.StringIO()):
-            lib.cmd_build_run_config(str(self.base), str(run), str(self.root), 'claude', '')
+            lib.cmd_build_run_config(str(self.base), str(run), str(self.root), 'mixed', '')
         runtime = json.loads(run.read_text())
         runtime['log'] = {'level': 'error'}
         with self.running_config(runtime) as ports:
@@ -466,7 +466,7 @@ class EnvSyncTests(unittest.TestCase):
                 shutil.copy2(REPO / 'ruleset/geosite-google.srs', self.root / 'ruleset/geosite-google.srs')
                 (self.root / 'proxy-domains.txt').write_text('dns.google\nantigravity-cli-auto-updater-*.run.app\n')
                 run = self.root / 'run.json'
-                for mode in ('mixed', 'tun', 'claude'):
+                for mode in ('mixed', 'tun'):
                     with patch.object(lib, '_load_synced_config', return_value=copy.deepcopy(source)), \
                          patch.object(lib.sys, 'platform', 'linux'):
                         lib.cmd_build_run_config(str(self.base), str(run), str(self.root), mode, '')
@@ -515,7 +515,7 @@ class EnvSyncTests(unittest.TestCase):
             'final': 'local', 'strategy': 'ipv4_only',
         }
         source['route']['default_domain_resolver'] = 'local'
-        for mode in ('mixed', 'tun', 'claude'):
+        for mode in ('mixed', 'tun'):
             with self.subTest(mode=mode):
                 run = self.root / 'run.json'
                 with patch.object(lib, '_load_synced_config', return_value=copy.deepcopy(source)), \

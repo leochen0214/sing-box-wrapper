@@ -15,6 +15,11 @@
           "enabled": true,
           "server_name": "dns.google"
         }
+      },
+      {
+        "tag": "local",
+        "type": "udp",
+        "server": "223.5.5.5"
       }
     ],
     "strategy": "ipv4_only",
@@ -30,6 +35,13 @@
           "geosite-google"
         ],
         "server": "remote"
+      },
+      {
+        "rule_set": [
+          "geosite-cn",
+          "geosite-geolocation-cn"
+        ],
+        "server": "local"
       }
     ],
     "final": "remote"
@@ -66,7 +78,7 @@
         "proxy-reality",
         "proxy-cdn"
       ],
-      "default": "proxy-shadowtls"
+      "default": "proxy-cdn"
     },
     {
       "type": "shadowsocks",
@@ -120,7 +132,8 @@
     },
     {
       "type": "direct",
-      "tag": "direct"
+      "tag": "direct",
+      "domain_resolver": "local"
     },
     {
       "type": "vless",

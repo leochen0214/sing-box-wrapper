@@ -5,10 +5,35 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import urllib.parse
+import urllib.request
 
 
 DNS_TAG = 'sb-corp-dns'
 OUTBOUND_TAG = 'sb-corp-direct'
+
+
+def discover_pac_proxy():
+    """Keep the legacy first-PROXY PAC discovery, scoped to corporate domains."""
+    if sys.platform != 'darwin':
+        return None
+    try:
+        result = subprocess.run(['networksetup', '-getautoproxyurl', 'Wi-Fi'],
+                                capture_output=True, text=True, timeout=5)
+        if result.returncode or not re.search(r'Enabled:\s*Yes', result.stdout):
+            return None
+        match = re.search(r'URL:\s*(\S+)', result.stdout)
+        if not match or urllib.parse.urlsplit(match[1]).scheme not in ('http', 'https'):
+            return None
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(match[1], timeout=3) as response:
+            content = response.read(262144).decode(errors='replace')
+        proxy = re.search(r'\bPROXY\s+([\w.-]+):(\d+)', content)
+        if proxy and 0 < int(proxy[2]) < 65536:
+            return proxy[1], int(proxy[2])
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    return None
 
 
 def dhcp_dns(interface):
@@ -59,6 +84,13 @@ def apply_corp_network(config, directory, interface):
     dns.setdefault('rules', []).insert(0, {'domain_suffix': domains, 'server': DNS_TAG})
     # Preserve a company proxy already discovered from the system PAC.
     corporate_proxy = next((item for item in outbounds if item.get('tag') == 'corp-proxy'), None)
+    if corporate_proxy is None:
+        proxy = discover_pac_proxy()
+        if proxy:
+            corporate_proxy = {'tag': 'corp-proxy', 'type': 'http',
+                               'server': proxy[0], 'server_port': proxy[1],
+                               'domain_resolver': DNS_TAG}
+            outbounds.append(corporate_proxy)
     outbound = 'corp-proxy' if corporate_proxy else OUTBOUND_TAG
     if not corporate_proxy:
         outbounds.append({'tag': OUTBOUND_TAG, 'type': 'direct', 'domain_resolver': DNS_TAG})

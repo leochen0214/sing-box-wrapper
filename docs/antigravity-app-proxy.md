@@ -35,11 +35,11 @@ export NO_PROXY="$no_proxy"
 
 ## 使用
 
-1. 启动 `sb mixed` 或 `sb claude`，让 `127.0.0.1:10887` 入口可用。
+1. 启动 `sb mixed`，让 `127.0.0.1:10887` 入口可用。
 2. 正常点击 Antigravity 图标启动；从 Dock 启动也会读取上述环境。
 3. 如果 App 在配置修改前已运行，正常退出并重新打开一次，让 Go 后台重新继承环境。
 
-mixed 与 claude 共用同一个代理入口，因此两者切换时无需修改 App 设置。claude 使用仓库中的 Google、Antigravity 和 Google 加密 DNS 分流规则。
+原 claude 启动模式已移除；mixed 统一使用仓库中的 Google、Claude、Antigravity 和加密 DNS 分流规则。
 
 固定端口为 `10887`。若今后修改 sb 的监听端口，需要同步修改脚本第一行并重启 App。sb 停止后，已运行进程仍持有启动时的代理环境；脚本不会动态清除运行中进程的变量。
 
